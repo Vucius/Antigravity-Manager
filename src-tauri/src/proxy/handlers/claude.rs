@@ -14,6 +14,7 @@ use tracing::{debug, error, info};
 
 use crate::proxy::common::client_adapter::CLIENT_ADAPTERS; // [NEW] Import Adapter Registry
 use crate::proxy::debug_logger;
+use crate::proxy::handlers::common::SafeResponseBuilderExt;
 use crate::proxy::mappers::claude::{
     clean_cache_control_from_messages, create_claude_sse_stream_with_anchor,
     filter_invalid_thinking_blocks_with_family, merge_consecutive_messages, models::MessageContent,
@@ -21,7 +22,6 @@ use crate::proxy::mappers::claude::{
 };
 use crate::proxy::mappers::context_manager::ContextManager;
 use crate::proxy::model_specs;
-use crate::proxy::handlers::common::SafeResponseBuilderExt;
 use crate::proxy::pipeline::timing::{TimingBuilderExt, TimingHeaders};
 use crate::proxy::server::AppState;
 use crate::proxy::upstream::client::{mask_email, parse_endpoint_name};

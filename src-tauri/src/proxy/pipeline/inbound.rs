@@ -8508,7 +8508,10 @@ mod tests {
             }
         });
         let degraded = InboundThinkingPipeline::try_degrade_thinking_budget(&mut body);
-        assert!(degraded, "thinkingLevel HIGH -> MEDIUM should still degrade");
+        assert!(
+            degraded,
+            "thinkingLevel HIGH -> MEDIUM should still degrade"
+        );
         assert_eq!(
             body["model"].as_str(),
             Some("gemini-3.1-pro-high"),

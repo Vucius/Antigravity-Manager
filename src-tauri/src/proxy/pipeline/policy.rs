@@ -409,7 +409,8 @@ pub async fn apply_upstream_403(
         Upstream403Action::ValidationChallenge => {
             tracing::warn!(
                 "[{}] VALIDATION_REQUIRED detected on account {}, temporarily blocking",
-                protocol, email
+                protocol,
+                email
             );
             let block_until = chrono::Utc::now().timestamp() + (10 * 60);
             if let Err(e) = token_manager
@@ -426,12 +427,15 @@ pub async fn apply_upstream_403(
             {
                 tracing::error!(
                     "[{}] Failed to set forbidden status for {}: {}",
-                    protocol, email, e
+                    protocol,
+                    email,
+                    e
                 );
             } else {
                 tracing::warn!(
                     "[{}] Account {} marked as forbidden due to 403",
-                    protocol, email
+                    protocol,
+                    email
                 );
             }
         }
@@ -782,8 +786,7 @@ mod tests {
         );
 
         // 非结构化文案（如普通权限报错恰好提及 VALIDATION_REQUIRED）不得误判为验证锁，应归为 Forbidden
-        let unstructured_mention =
-            r#"{"error":{"code":403,"message":"See VALIDATION_REQUIRED docs","status":"PERMISSION_DENIED"}}"#;
+        let unstructured_mention = r#"{"error":{"code":403,"message":"See VALIDATION_REQUIRED docs","status":"PERMISSION_DENIED"}}"#;
         assert_eq!(
             classify_upstream_403(403, unstructured_mention),
             Upstream403Action::Forbidden

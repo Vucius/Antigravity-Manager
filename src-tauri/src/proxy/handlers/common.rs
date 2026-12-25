@@ -43,7 +43,11 @@ impl SafeResponseBuilderExt for axum::http::response::Builder {
     fn safe_body(self, body: axum::body::Body) -> Response {
         self.body(body).unwrap_or_else(|e| {
             tracing::error!("Failed to build HTTP response: {}", e);
-            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to build response").into_response()
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to build response",
+            )
+                .into_response()
         })
     }
 }

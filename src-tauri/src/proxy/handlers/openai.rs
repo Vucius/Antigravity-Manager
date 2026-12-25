@@ -9,12 +9,12 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tracing::{debug, error, info}; // Import Engine trait for encode method
 
+use crate::proxy::handlers::common::SafeResponseBuilderExt;
 use crate::proxy::mappers::openai::{
     split_namespace_tool_name, transform_openai_request_with_session,
     transform_openai_response_with_anchor, OpenAIContent, OpenAIContentBlock, OpenAIRequest,
     OpenAIResponse,
 };
-use crate::proxy::handlers::common::SafeResponseBuilderExt;
 use crate::proxy::pipeline::timing::{TimingBuilderExt, TimingHeaders};
 // use crate::proxy::upstream::client::UpstreamClient; // 通过 state 获取
 use crate::proxy::debug_logger;
@@ -7961,9 +7961,8 @@ pub async fn handle_responses_websocket(
     >,
 ) -> Response {
     let peer_ip = connect_info.map(|ci| ci.0.ip());
-    let client_ip =
-        crate::proxy::middleware::ip_filter::extract_client_ip_parts(peer_ip, &headers)
-            .unwrap_or_else(|| "127.0.0.1".to_string());
+    let client_ip = crate::proxy::middleware::ip_filter::extract_client_ip_parts(peer_ip, &headers)
+        .unwrap_or_else(|| "127.0.0.1".to_string());
     ws.on_upgrade(move |socket| {
         handle_websocket_session(socket, headers, state, user_identity, client_ip)
     })
