@@ -677,8 +677,8 @@ impl AxumServer {
         // 构建路由 - 使用新架构的 handlers！
         use crate::proxy::handlers;
         use crate::proxy::middleware::{
-            auth_middleware, cors_layer, ip_filter_middleware, monitor_middleware,
-            service_status_middleware,
+            admin_cors_layer, auth_middleware, cors_layer, ip_filter_middleware,
+            monitor_middleware, service_status_middleware,
         };
         use crate::proxy::stage_trace::stage_trace_middleware;
 
@@ -779,7 +779,6 @@ impl AxumServer {
                 "/v1/models/detect",
                 post(handlers::common::handle_detect_model),
             )
-            .route("/internal/warmup", post(handlers::warmup::handle_warmup)) // 内部预热端点
             .route("/v1/api/event_logging/batch", post(silent_ok_handler))
             .route("/v1/api/event_logging", post(silent_ok_handler))
             .route(
@@ -793,8 +792,8 @@ impl AxumServer {
             )
             // 应用 AI 服务特定的层
             // 注意：Axum layer 执行顺序是从下往上（洋葱模型）
-            // 请求: ip_filter -> auth -> decompression -> monitor -> handler
-            // 响应: handler -> monitor -> decompression -> auth -> ip_filter
+            // 请求: cors -> stage_trace -> ip_filter -> auth -> decompression -> monitor -> handler
+            // 响应: handler -> monitor -> decompression -> auth -> ip_filter -> stage_trace -> cors
             // monitor 需要在 auth 之后执行才能获取 UserTokenIdentity
             // decompression 置于 auth 之后可防止未鉴权的大体积解压缩炸弹攻击，同时置于 monitor 之前确保审计层获得真实解码请求文本与模型字段
             .layer(axum::middleware::from_fn_with_state(
@@ -812,9 +811,24 @@ impl AxumServer {
             ))
             // 阶段时间线中间件置于最外层：确保鉴权/IP 拦截也会留下“请求到过网关”的痕迹，
             // 且客户端中途断开时由 Drop 守卫落一条 canceled 到 error.log。
+            .layer(axum::middleware::from_fn(stage_trace_middleware))
+            // 宽松 CORS 仅限 AI 协议路由，不向下渗透至 /api/* 与 /internal/*
+            .layer(cors_layer());
+
+        // 1b. 内部控制路由 (/internal/*)：严禁挂载任何宽泛 CORS，且需满足直连回环 + 进程令牌校验
+        let internal_routes = Router::new()
+            .route("/internal/warmup", post(handlers::warmup::handle_warmup))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                ip_filter_middleware,
+            ))
             .layer(axum::middleware::from_fn(stage_trace_middleware));
 
-        let admin_routes = Self::build_admin_routes(&state);
+        let admin_routes = Self::build_admin_routes(&state).layer(admin_cors_layer());
 
         // 3. 整合并应用全局层
         // 从环境变量读取 body 大小限制，默认 256MB
@@ -823,6 +837,7 @@ impl AxumServer {
 
         let app = Router::new()
             .nest("/api", admin_routes)
+            .merge(internal_routes)
             .merge(proxy_routes)
             // 公开路由 (无需鉴权)
             .route("/auth/callback", get(handle_oauth_callback))
@@ -831,7 +846,6 @@ impl AxumServer {
                 state.clone(),
                 service_status_middleware,
             ))
-            .layer(cors_layer())
             .layer(DefaultBodyLimit::max(max_body_size)) // 放宽 body 大小限制
             .with_state(state.clone());
 
@@ -3270,6 +3284,10 @@ async fn admin_test_model(
     let resp = client
         .post(&warmup_url)
         .header("Content-Type", "application/json")
+        .header(
+            crate::proxy::middleware::auth::INTERNAL_TOKEN_HEADER,
+            crate::proxy::middleware::auth::internal_process_token(),
+        )
         .json(&body)
         .send()
         .await

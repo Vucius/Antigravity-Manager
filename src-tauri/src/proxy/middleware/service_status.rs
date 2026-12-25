@@ -25,9 +25,10 @@ pub async fn service_status_middleware(
     next: Next,
 ) -> Response {
     let path = request.uri().path();
-    let is_loopback = crate::proxy::middleware::ip_filter::is_direct_loopback(&request);
+    let is_authorized_internal =
+        crate::proxy::middleware::auth::is_authorized_internal_request(&request);
 
-    if is_service_status_bypassed(path, is_loopback) {
+    if is_service_status_bypassed(path, is_authorized_internal) {
         return next.run(request).await;
     }
 
