@@ -307,7 +307,14 @@ pub fn extract_client_ip(request: &Request) -> Option<String> {
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|info| info.0.ip());
+    extract_client_ip_parts(peer_ip, request.headers())
+}
 
+/// 从已拆分的 TCP 对端地址与请求头中提取客户端 IP（供 HTTP 中间件与 WebSocket 升级复用）。
+pub fn extract_client_ip_parts(
+    peer_ip: Option<std::net::IpAddr>,
+    headers: &axum::http::HeaderMap,
+) -> Option<String> {
     // 只有经由本机反代/隧道 (127.0.0.1 / ::1) 转发，或显式开启 ABV_TRUST_FORWARDED_HEADERS，
     // 才采信 X-Forwarded-For / X-Real-IP；直连 LAN/公网请求严禁凭转发头伪造源 IP。
     // 单元测试中若未挂载 ConnectInfo，保留既有行为以兼容无 Socket 的 Router::oneshot 测试；
@@ -316,14 +323,12 @@ pub fn extract_client_ip(request: &Request) -> Option<String> {
         peer_ip.map(ip_is_loopback).unwrap_or(cfg!(test)) || trust_forwarded_headers_env();
 
     if trust_forwarded {
-        let raw = request
-            .headers()
+        let raw = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.split(',').next().unwrap_or(s).trim())
             .or_else(|| {
-                request
-                    .headers()
+                headers
                     .get("x-real-ip")
                     .and_then(|v| v.to_str().ok())
                     .map(|s| s.trim())
