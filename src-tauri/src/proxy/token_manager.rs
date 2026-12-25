@@ -8206,6 +8206,33 @@ impl TokenManager {
             let guardian = self.qos_guardian.clone();
             if let Some(token) = self.tokens.get(&account_id).map(|r| r.value().clone()) {
                 tokio::spawn(async move {
+                    struct ProbeCompletionGuard {
+                        guardian: Arc<crate::proxy::qos_guardian::QoSGuardian>,
+                        account_id: String,
+                        level: usize,
+                        completed: bool,
+                    }
+                    impl Drop for ProbeCompletionGuard {
+                        fn drop(&mut self) {
+                            if !self.completed {
+                                tracing::warn!(
+                                    "⚠️ [QoS Probe] Probe task for account {} (Level {}) aborted unexpectedly; escalating back to jail to prevent Probing blackhole.",
+                                    self.account_id,
+                                    self.level
+                                );
+                                self.guardian
+                                    .mark_probe_failed(&self.account_id, self.level);
+                            }
+                        }
+                    }
+
+                    let mut completion_guard = ProbeCompletionGuard {
+                        guardian: guardian.clone(),
+                        account_id: account_id.clone(),
+                        level,
+                        completed: false,
+                    };
+
                     tracing::info!(
                         "🔍 [QoS Probe] Sending synthetic 'Hello' probe to account {} (Level {})...",
                         account_id,
@@ -8220,6 +8247,7 @@ impl TokenManager {
                                 ttft_ms / 1000.0
                             );
                             guardian.mark_probe_passed(&account_id, level);
+                            completion_guard.completed = true;
                         }
                         Ok(ttft_ms) => {
                             tracing::warn!(
@@ -8228,6 +8256,7 @@ impl TokenManager {
                                 ttft_ms / 1000.0
                             );
                             let (next_lv, wait) = guardian.mark_probe_failed(&account_id, level);
+                            completion_guard.completed = true;
                             tracing::warn!(
                                 "Account {} escalated to Level {} (wait {:?})",
                                 account_id,
@@ -8242,6 +8271,7 @@ impl TokenManager {
                                 err
                             );
                             let (next_lv, wait) = guardian.mark_probe_failed(&account_id, level);
+                            completion_guard.completed = true;
                             tracing::warn!(
                                 "Account {} escalated to Level {} (wait {:?})",
                                 account_id,
@@ -8251,6 +8281,13 @@ impl TokenManager {
                         }
                     }
                 });
+            } else {
+                // 账号在探针派发瞬间已被卸载/重载：立即释放 Probing 状态，杜绝永久黑洞
+                tracing::debug!(
+                    "🧹 [QoS Probe] Account {} not found in active token pool; releasing orphaned Probing state.",
+                    account_id
+                );
+                guardian.release_probing_if_unloaded(&account_id);
             }
         }
     }
