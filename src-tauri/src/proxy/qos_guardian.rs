@@ -408,6 +408,19 @@ impl QoSGuardian {
         if self.session_watermarks.len() > 2000 {
             self.session_watermarks
                 .retain(|_, (_, ts)| now.duration_since(*ts).as_secs() < 15 * 60);
+            // TTL 清理后仍超上限时，先收集快照释放迭代读锁再按最旧时间淘汰，遵循 #3749 避免 DashMap 自死锁
+            if self.session_watermarks.len() > 2000 {
+                let to_remove = self.session_watermarks.len().saturating_sub(1600);
+                let mut entries: Vec<((String, String), Instant)> = self
+                    .session_watermarks
+                    .iter()
+                    .map(|e| (e.key().clone(), e.value().1))
+                    .collect();
+                entries.sort_by_key(|(_, ts)| *ts);
+                for (k, _) in entries.into_iter().take(to_remove) {
+                    self.session_watermarks.remove(&k);
+                }
+            }
         }
     }
 
@@ -1813,5 +1826,14 @@ mod tests {
             guardian.get_state("acc_jailed"),
             AccountQoSState::Jailed { .. }
         ));
+    }
+
+    #[test]
+    fn update_watermark_enforces_hard_capacity_cap() {
+        let guardian = QoSGuardian::new();
+        for i in 0..2150 {
+            guardian.update_watermark("acc-1", Some(&format!("sess-{i}")), Some(10_000));
+        }
+        assert!(guardian.session_watermarks.len() <= 2000);
     }
 }

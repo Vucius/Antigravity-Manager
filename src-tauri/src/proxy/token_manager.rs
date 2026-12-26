@@ -114,7 +114,15 @@ async fn update_account_json(
 ) -> Result<(), String> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        // 严格遵循两级锁序：ACCOUNT_INDEX_LOCK -> ACCOUNT_FILE_LOCKS[account_id]
         let _account_write = crate::modules::account::lock_account_file_updates()?;
+        let file_lock = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(crate::modules::account::get_account_lock);
+        let _file_guard = file_lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
         let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败: {}", e))?;
         let mut content: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("解析 JSON 失败: {}", e))?;
@@ -6009,9 +6017,12 @@ impl TokenManager {
             .data_dir
             .join("accounts")
             .join(format!("{}.json", account_id));
+        // 严格遵循两级锁序：ACCOUNT_INDEX_LOCK -> ACCOUNT_FILE_LOCKS[account_id]
         let Ok(_account_write) = crate::modules::account::lock_account_file_updates() else {
             return false;
         };
+        let file_lock = crate::modules::account::get_account_lock(account_id);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return false;
         };
