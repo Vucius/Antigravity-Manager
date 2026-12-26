@@ -305,7 +305,7 @@ impl ThinkingStore {
         };
 
         if let Some(saved) = persist {
-            if let Err(e) = crate::modules::proxy_db::save_thinking_record_with_anchor(
+            crate::modules::proxy_db::enqueue_thinking_save_with_anchor(
                 store_key,
                 &saved.fingerprint,
                 &saved.thought,
@@ -314,13 +314,7 @@ impl ThinkingStore {
                 &saved.tool_names,
                 &saved.visible,
                 Some(&saved.context_anchor),
-            ) {
-                tracing::warn!(
-                    "[ThinkingStore] Failed to persist record for {}: {}",
-                    store_key,
-                    e
-                );
-            }
+            );
         }
     }
 
@@ -339,7 +333,7 @@ impl ThinkingStore {
             }
         }
         if persist {
-            let _ = crate::modules::proxy_db::touch_thinking_session(store_key);
+            crate::modules::proxy_db::enqueue_touch_thinking_session(store_key);
         }
     }
 
@@ -491,7 +485,7 @@ impl ThinkingStore {
             }
             if let Some((idx, rec)) = to_upgrade.last() {
                 if *idx + 1 == existing.len() {
-                    let _ = crate::modules::proxy_db::save_thinking_record_with_anchor(
+                    crate::modules::proxy_db::enqueue_thinking_save_with_anchor(
                         store_key,
                         &rec.fingerprint,
                         &rec.thought,

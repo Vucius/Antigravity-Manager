@@ -3827,7 +3827,8 @@ async fn admin_get_token_stats_account_trend_daily(
 
 async fn admin_clear_token_stats() -> impl IntoResponse {
     let res = tokio::task::spawn_blocking(|| {
-        // Clear databases (brute force)
+        // 先关闭持久化写连接，确保各平台（尤其 Windows）安全删库重建
+        token_stats::reset_write_connection();
         if let Ok(path) = token_stats::get_db_path() {
             let _ = std::fs::remove_file(path);
         }

@@ -309,6 +309,231 @@ fn open_thinking_db_at(db_path: &PathBuf) -> Result<Connection, String> {
 
 static THINKING_DB: OnceLock<Mutex<Option<(PathBuf, Connection)>>> = OnceLock::new();
 
+struct ThinkingReadPool {
+    path: PathBuf,
+    conns: Vec<Arc<Mutex<Connection>>>,
+    next: AtomicUsize,
+}
+
+static THINKING_READ_POOL: OnceLock<Mutex<Option<Arc<ThinkingReadPool>>>> = OnceLock::new();
+
+enum ThinkingWriteCmd {
+    SaveRecord {
+        db_path: PathBuf,
+        session_key: String,
+        fingerprint: String,
+        thought: String,
+        signature: Option<String>,
+        tool_ids: Vec<String>,
+        tool_names: Vec<String>,
+        visible: String,
+        context_anchor: Option<String>,
+    },
+    TouchSession {
+        db_path: PathBuf,
+        session_key: String,
+    },
+    HealCausalId {
+        db_path: PathBuf,
+        rec_id: i64,
+        causal_id: String,
+    },
+    HealSignature {
+        db_path: PathBuf,
+        rec_id: i64,
+        signature: String,
+    },
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+static THINKING_WRITE_TX: OnceLock<std::sync::mpsc::SyncSender<ThinkingWriteCmd>> = OnceLock::new();
+static PENDING_THINKING_WRITES: AtomicUsize = AtomicUsize::new(0);
+
+fn thinking_writer_tx() -> &'static std::sync::mpsc::SyncSender<ThinkingWriteCmd> {
+    THINKING_WRITE_TX.get_or_init(|| {
+        let cap = crate::proxy::cache_profile().queue_cap.max(256);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<ThinkingWriteCmd>(cap);
+        let _ = std::thread::Builder::new()
+            .name("ag-thinking-writer".to_string())
+            .spawn(move || run_thinking_writer_loop(rx));
+        tx
+    })
+}
+
+fn run_thinking_writer_loop(rx: std::sync::mpsc::Receiver<ThinkingWriteCmd>) {
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            ThinkingWriteCmd::SaveRecord {
+                db_path,
+                session_key,
+                fingerprint,
+                thought,
+                signature,
+                tool_ids,
+                tool_names,
+                visible,
+                context_anchor,
+            } => {
+                if let Ok(conn) = thinking_db_at_raw(&db_path) {
+                    if let Err(e) = save_thinking_record_on_conn(
+                        &conn,
+                        &session_key,
+                        &fingerprint,
+                        &thought,
+                        signature.as_deref(),
+                        &tool_ids,
+                        &tool_names,
+                        &visible,
+                        context_anchor.as_deref(),
+                    ) {
+                        tracing::debug!(
+                            "[ThinkingWriter] Failed async save for {}: {}",
+                            session_key,
+                            e
+                        );
+                    }
+                }
+                PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
+            }
+            ThinkingWriteCmd::TouchSession {
+                db_path,
+                session_key,
+            } => {
+                if let Ok(conn) = thinking_db_at_raw(&db_path) {
+                    let _ = touch_thinking_session_on_conn(&conn, &session_key);
+                }
+                PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
+            }
+            ThinkingWriteCmd::HealCausalId {
+                db_path,
+                rec_id,
+                causal_id,
+            } => {
+                if let Ok(conn) = thinking_db_at_raw(&db_path) {
+                    let _ = conn.execute(
+                        "UPDATE thinking_records SET causal_tool_id = ?1 WHERE id = ?2 AND causal_tool_id IS NULL",
+                        params![causal_id, rec_id],
+                    );
+                }
+                PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
+            }
+            ThinkingWriteCmd::HealSignature {
+                db_path,
+                rec_id,
+                signature,
+            } => {
+                if let Ok(conn) = thinking_db_at_raw(&db_path) {
+                    let _ = conn.execute(
+                        "UPDATE thinking_records SET signature = ?1 WHERE id = ?2",
+                        params![signature, rec_id],
+                    );
+                }
+                PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
+            }
+            ThinkingWriteCmd::Flush(ack) => {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
+/// 若后台 `ag-thinking-writer` 尚有未落盘写入，则等待其排空以保证读后写与删除顺序严格线性一致；
+/// 稳态空闲时仅做一次无锁原子读（零开销）。
+pub fn flush_thinking_writes() {
+    if PENDING_THINKING_WRITES.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(tx) = THINKING_WRITE_TX.get() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+    if tx.send(ThinkingWriteCmd::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(5));
+    }
+}
+
+/// 非阻塞投递思考记录持久化至后台 `ag-thinking-writer` 线程（Tokio 热路径零同步磁盘阻塞）。
+#[allow(clippy::too_many_arguments)]
+pub fn enqueue_thinking_save_with_anchor(
+    session_key: &str,
+    fingerprint: &str,
+    thought: &str,
+    signature: Option<&str>,
+    tool_ids: &[String],
+    tool_names: &[String],
+    visible: &str,
+    context_anchor: Option<&str>,
+) {
+    if session_key.is_empty() {
+        return;
+    }
+    let Ok(db_path) = get_thinking_db_path() else {
+        return;
+    };
+    let cmd = ThinkingWriteCmd::SaveRecord {
+        db_path,
+        session_key: session_key.to_string(),
+        fingerprint: fingerprint.to_string(),
+        thought: thought.to_string(),
+        signature: signature.map(str::to_string),
+        tool_ids: tool_ids.to_vec(),
+        tool_names: tool_names.to_vec(),
+        visible: visible.to_string(),
+        context_anchor: context_anchor.map(str::to_string),
+    };
+    PENDING_THINKING_WRITES.fetch_add(1, Ordering::AcqRel);
+    if let Err(err) = thinking_writer_tx().try_send(cmd) {
+        PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
+        tracing::debug!(
+            "[ThinkingWriter] Queue full, skipping background save for {}: {}",
+            session_key,
+            err
+        );
+    }
+}
+
+/// 非阻塞投递会话活跃时间戳刷新至后台 `ag-thinking-writer` 线程。
+pub fn enqueue_touch_thinking_session(session_key: &str) {
+    if session_key.is_empty() {
+        return;
+    }
+    let Ok(db_path) = get_thinking_db_path() else {
+        return;
+    };
+    let cmd = ThinkingWriteCmd::TouchSession {
+        db_path,
+        session_key: session_key.to_string(),
+    };
+    PENDING_THINKING_WRITES.fetch_add(1, Ordering::AcqRel);
+    if thinking_writer_tx().try_send(cmd).is_err() {
+        PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn enqueue_thinking_heal_causal_id(db_path: &PathBuf, rec_id: i64, causal_id: &str) {
+    let cmd = ThinkingWriteCmd::HealCausalId {
+        db_path: db_path.clone(),
+        rec_id,
+        causal_id: causal_id.to_string(),
+    };
+    PENDING_THINKING_WRITES.fetch_add(1, Ordering::AcqRel);
+    if thinking_writer_tx().try_send(cmd).is_err() {
+        PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn enqueue_thinking_heal_signature(db_path: &PathBuf, rec_id: i64, signature: &str) {
+    let cmd = ThinkingWriteCmd::HealSignature {
+        db_path: db_path.clone(),
+        rec_id,
+        signature: signature.to_string(),
+    };
+    PENDING_THINKING_WRITES.fetch_add(1, Ordering::AcqRel);
+    if thinking_writer_tx().try_send(cmd).is_err() {
+        PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
+    }
+}
+
 pub struct ThinkingDbGuard(MutexGuard<'static, Option<(PathBuf, Connection)>>);
 
 impl std::ops::Deref for ThinkingDbGuard {
@@ -324,18 +549,74 @@ impl std::ops::DerefMut for ThinkingDbGuard {
     }
 }
 
-/// Process-lifetime connection to thinking_store.db.
-/// Fill/hydrate must not open proxy_logs.db (it can be multi-GB on HDD).
-/// Automatically tracks data directory changes and reuses connection with fast pragmas.
-fn thinking_db() -> Result<ThinkingDbGuard, String> {
-    let db_path = get_thinking_db_path()?;
+fn thinking_db_at_raw(db_path: &PathBuf) -> Result<ThinkingDbGuard, String> {
     let slot = THINKING_DB.get_or_init(|| Mutex::new(None));
     let mut guard = slot.lock().map_err(|e| format!("thinking db lock: {e}"))?;
-    if guard.as_ref().map(|(p, _)| p) != Some(&db_path) {
-        let conn = open_thinking_db_at(&db_path)?;
-        *guard = Some((db_path, conn));
+    if guard.as_ref().map(|(p, _)| p) != Some(db_path) {
+        let conn = open_thinking_db_at(db_path)?;
+        *guard = Some((db_path.clone(), conn));
     }
     Ok(ThinkingDbGuard(guard))
+}
+
+/// Process-lifetime write connection to thinking_store.db.
+/// Flushes pending async writes before acquiring the write lock so synchronous
+/// deletes/purges never reorder ahead of enqueued saves.
+fn thinking_db() -> Result<ThinkingDbGuard, String> {
+    flush_thinking_writes();
+    let db_path = get_thinking_db_path()?;
+    thinking_db_at_raw(&db_path)
+}
+
+fn thinking_read_pool(db_path: &PathBuf) -> Result<Arc<ThinkingReadPool>, String> {
+    if !db_path.exists() {
+        // 确保库文件与 schema 已创建，再建立只读连接池
+        let _ = thinking_db_at_raw(db_path)?;
+    }
+    let pool_size = crate::proxy::cache_profile().read_pool_size.max(2);
+    let mut guard = THINKING_READ_POOL
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let need_init = match guard.as_ref() {
+        Some(pool) => &pool.path != db_path || pool.conns.len() != pool_size,
+        None => true,
+    };
+    if need_init {
+        let mut conns = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let conn = Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| e.to_string())?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| e.to_string())?;
+            let _ = conn.pragma_update(None, "cache_size", -8000);
+            conns.push(Arc::new(Mutex::new(conn)));
+        }
+        *guard = Some(Arc::new(ThinkingReadPool {
+            path: db_path.clone(),
+            conns,
+            next: AtomicUsize::new(0),
+        }));
+    }
+    Ok(Arc::clone(guard.as_ref().expect("thinking read pool")))
+}
+
+fn with_thinking_read_conn<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&Connection, &PathBuf) -> Result<T, String>,
+{
+    flush_thinking_writes();
+    let db_path = get_thinking_db_path()?;
+    let pool = thinking_read_pool(&db_path)?;
+    let idx = pool.next.fetch_add(1, Ordering::Relaxed) % pool.conns.len();
+    let conn = pool.conns[idx]
+        .lock()
+        .map_err(|e| format!("thinking read conn lock: {e}"))?;
+    f(&conn, &db_path)
 }
 
 fn mark_thinking_imported(conn: &Connection) {
@@ -1109,7 +1390,7 @@ pub fn save_thinking_record_with_anchor(
     thought: &str,
     signature: Option<&str>,
     tool_ids: &[String],
-    _tool_names: &[String],
+    tool_names: &[String],
     visible: &str,
     context_anchor: Option<&str>,
 ) -> Result<(), String> {
@@ -1117,6 +1398,31 @@ pub fn save_thinking_record_with_anchor(
         return Ok(());
     }
     let conn = thinking_db()?;
+    save_thinking_record_on_conn(
+        &conn,
+        session_key,
+        fingerprint,
+        thought,
+        signature,
+        tool_ids,
+        tool_names,
+        visible,
+        context_anchor,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn save_thinking_record_on_conn(
+    conn: &Connection,
+    session_key: &str,
+    fingerprint: &str,
+    thought: &str,
+    signature: Option<&str>,
+    tool_ids: &[String],
+    _tool_names: &[String],
+    visible: &str,
+    context_anchor: Option<&str>,
+) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp_millis();
     let normalized_tool_ids: Vec<String> = tool_ids
         .iter()
@@ -1327,26 +1633,40 @@ pub fn load_thinking_records(session_key: &str) -> Result<Vec<PersistedThinkingR
     if session_key.is_empty() {
         return Ok(Vec::new());
     }
-    let conn = thinking_db()?;
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
-             FROM thinking_records
-             WHERE session_key = ?1
-             ORDER BY id ASC",
-        )
-        .map_err(|e| e.to_string())?;
+    with_thinking_read_conn(|conn, _db_path| {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
+                 FROM thinking_records
+                 WHERE session_key = ?1
+                 ORDER BY id ASC",
+            )
+            .map_err(|e| e.to_string())?;
 
-    let rows = stmt
-        .query_map(params![session_key], |row| {
-            let fp: String = row.get(0)?;
-            let thought_raw: Vec<u8> = row.get(1)?;
-            let signature: Option<String> = row.get(2)?;
-            let tool_ids_str: String = row.get(3)?;
-            let tool_names_str: String = row.get(4)?;
-            let visible: String = row.get(5)?;
-            let context_anchor: String = row.get(6)?;
-            Ok((
+        let rows = stmt
+            .query_map(params![session_key], |row| {
+                let fp: String = row.get(0)?;
+                let thought_raw: Vec<u8> = row.get(1)?;
+                let signature: Option<String> = row.get(2)?;
+                let tool_ids_str: String = row.get(3)?;
+                let tool_names_str: String = row.get(4)?;
+                let visible: String = row.get(5)?;
+                let context_anchor: String = row.get(6)?;
+                Ok((
+                    fp,
+                    thought_raw,
+                    signature,
+                    tool_ids_str,
+                    tool_names_str,
+                    visible,
+                    context_anchor,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut result = Vec::new();
+        for row in rows {
+            if let Ok((
                 fp,
                 thought_raw,
                 signature,
@@ -1354,40 +1674,28 @@ pub fn load_thinking_records(session_key: &str) -> Result<Vec<PersistedThinkingR
                 tool_names_str,
                 visible,
                 context_anchor,
-            ))
-        })
-        .map_err(|e| e.to_string())?;
-
-    let mut result = Vec::new();
-    for row in rows {
-        if let Ok((
-            fp,
-            thought_raw,
-            signature,
-            tool_ids_str,
-            tool_names_str,
-            visible,
-            context_anchor,
-        )) = row
-        {
-            let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
-            let tool_names: Vec<String> = serde_json::from_str(&tool_names_str).unwrap_or_default();
-            result.push(PersistedThinkingRecord {
-                fingerprint: fp,
-                thought: unpack_thought(&thought_raw),
-                signature: persist_signature(signature.as_deref()),
-                tool_ids,
-                tool_names,
-                visible,
-                context_anchor,
-            });
+            )) = row
+            {
+                let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
+                let tool_names: Vec<String> =
+                    serde_json::from_str(&tool_names_str).unwrap_or_default();
+                result.push(PersistedThinkingRecord {
+                    fingerprint: fp,
+                    thought: unpack_thought(&thought_raw),
+                    signature: persist_signature(signature.as_deref()),
+                    tool_ids,
+                    tool_names,
+                    visible,
+                    context_anchor,
+                });
+            }
         }
-    }
-    Ok(result)
+        Ok(result)
+    })
 }
 
 /// 根据 tool_id (因果伪哈希 ID 或原生 ID) 精准穿透点查历史思考
-/// 采用双轨索引极速点查 + 老数据自动静默自愈机制
+/// 采用双轨索引极速点查 + 老数据后台静默自愈机制（读池与写连接完全隔离）
 pub fn load_thinking_by_tool_id(
     session_key: &str,
     tool_id: &str,
@@ -1401,170 +1709,158 @@ pub fn load_thinking_by_tool_id(
         candidate_ids.push(tool_id);
     }
 
-    let conn = thinking_db()?;
+    with_thinking_read_conn(|conn, db_path| {
+        for candidate in &candidate_ids {
+            // 1. Track 1 (Fastest Path): 优先按因果伪哈希 ID 走 idx_thinking_rec_causal 专属局部索引 (0.02ms 纳秒级命中)
+            let mut causal_stmt = conn
+                .prepare_cached(
+                    "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
+                     FROM thinking_records
+                     WHERE session_key = ?1 AND causal_tool_id = ?2
+                     ORDER BY id DESC LIMIT 1",
+                )
+                .map_err(|e| e.to_string())?;
 
-    for candidate in candidate_ids {
-        // 1. Track 1 (Fastest Path): 优先按因果伪哈希 ID 走 idx_thinking_rec_causal 专属局部索引 (0.02ms 纳秒级命中)
-        let mut causal_stmt = conn
-            .prepare_cached(
-                "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
-                 FROM thinking_records
-                 WHERE session_key = ?1 AND causal_tool_id = ?2
-                 ORDER BY id DESC LIMIT 1",
-            )
-            .map_err(|e| e.to_string())?;
+            let mut causal_rows = causal_stmt
+                .query(params![session_key, candidate])
+                .map_err(|e| e.to_string())?;
 
-        let mut causal_rows = causal_stmt
-            .query(params![session_key, candidate])
-            .map_err(|e| e.to_string())?;
+            if let Some(row) = causal_rows.next().map_err(|e| e.to_string())? {
+                let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
+                let fp: String = row.get(1).map_err(|e| e.to_string())?;
+                let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
+                let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+                let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
+                let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
+                let visible: String = row.get(6).map_err(|e| e.to_string())?;
+                let context_anchor: String = row.get(7).map_err(|e| e.to_string())?;
+                let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
+                let tool_names: Vec<String> =
+                    serde_json::from_str(&tool_names_str).unwrap_or_default();
+                let healed_sig = persist_signature(raw_signature.as_deref());
 
-        if let Some(row) = causal_rows.next().map_err(|e| e.to_string())? {
-            let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
-            let fp: String = row.get(1).map_err(|e| e.to_string())?;
-            let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
-            let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
-            let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
-            let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
-            let visible: String = row.get(6).map_err(|e| e.to_string())?;
-            let context_anchor: String = row.get(7).map_err(|e| e.to_string())?;
-            let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
-            let tool_names: Vec<String> = serde_json::from_str(&tool_names_str).unwrap_or_default();
-            let healed_sig = persist_signature(raw_signature.as_deref());
-
-            // 反向写回优化：若数据库中存储了损坏/非标准签名，命中后自愈并写回更新 SQLite
-            if let Some(ref h_sig) = healed_sig {
-                if raw_signature.as_ref() != Some(h_sig) {
-                    let _ = conn.execute(
-                        "UPDATE thinking_records SET signature = ?1 WHERE id = ?2",
-                        params![h_sig, rec_id],
-                    );
+                // 反向写回优化：异步投递至后台写线程自愈，不阻塞只读连接
+                if let Some(ref h_sig) = healed_sig {
+                    if raw_signature.as_ref() != Some(h_sig) {
+                        enqueue_thinking_heal_signature(db_path, rec_id, h_sig);
+                    }
                 }
+
+                return Ok(Some(PersistedThinkingRecord {
+                    fingerprint: fp,
+                    thought: unpack_thought(&thought_raw),
+                    signature: healed_sig,
+                    tool_ids,
+                    tool_names,
+                    visible,
+                    context_anchor,
+                }));
             }
 
-            return Ok(Some(PersistedThinkingRecord {
-                fingerprint: fp,
-                thought: unpack_thought(&thought_raw),
-                signature: healed_sig,
-                tool_ids,
-                tool_names,
-                visible,
-                context_anchor,
-            }));
+            // 2. Track 2 (Legacy Path): 兼容旧版 primary_tool_id (走 idx_thinking_rec_tool 索引点查)
+            let mut primary_stmt = conn
+                .prepare_cached(
+                    "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
+                     FROM thinking_records
+                     WHERE session_key = ?1 AND primary_tool_id = ?2
+                     ORDER BY id DESC LIMIT 1",
+                )
+                .map_err(|e| e.to_string())?;
+
+            let mut primary_rows = primary_stmt
+                .query(params![session_key, candidate])
+                .map_err(|e| e.to_string())?;
+
+            if let Some(row) = primary_rows.next().map_err(|e| e.to_string())? {
+                let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
+                let fp: String = row.get(1).map_err(|e| e.to_string())?;
+                let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
+                let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+                let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
+                let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
+                let visible: String = row.get(6).map_err(|e| e.to_string())?;
+                let context_anchor: String = row.get(7).map_err(|e| e.to_string())?;
+                let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
+                let tool_names: Vec<String> =
+                    serde_json::from_str(&tool_names_str).unwrap_or_default();
+                let healed_sig = persist_signature(raw_signature.as_deref());
+
+                // 3. Track 3 (In-Place Self-Healing): 后台异步静默修复老数据
+                if is_synthetic_tool_id(candidate) {
+                    enqueue_thinking_heal_causal_id(db_path, rec_id, candidate);
+                }
+                if let Some(ref h_sig) = healed_sig {
+                    if raw_signature.as_ref() != Some(h_sig) {
+                        enqueue_thinking_heal_signature(db_path, rec_id, h_sig);
+                    }
+                }
+
+                return Ok(Some(PersistedThinkingRecord {
+                    fingerprint: fp,
+                    thought: unpack_thought(&thought_raw),
+                    signature: healed_sig,
+                    tool_ids,
+                    tool_names,
+                    visible,
+                    context_anchor,
+                }));
+            }
+
+            // 4. Track 4 (Fallback Path): 极端情况兼容最古老旧记录 (tool_ids 列表内模糊包含)
+            let pattern = format!("%\"{}\"%", candidate);
+            let mut fallback_stmt = conn
+                .prepare_cached(
+                    "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
+                     FROM thinking_records
+                     WHERE session_key = ?1 AND tool_ids LIKE ?2
+                     ORDER BY id DESC LIMIT 1",
+                )
+                .map_err(|e| e.to_string())?;
+
+            let mut fallback_rows = fallback_stmt
+                .query(params![session_key, pattern])
+                .map_err(|e| e.to_string())?;
+
+            if let Some(row) = fallback_rows.next().map_err(|e| e.to_string())? {
+                let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
+                let fp: String = row.get(1).map_err(|e| e.to_string())?;
+                let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
+                let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+                let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
+                let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
+                let visible: String = row.get(6).map_err(|e| e.to_string())?;
+                let context_anchor: String = row.get(7).map_err(|e| e.to_string())?;
+                let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
+                let tool_names: Vec<String> =
+                    serde_json::from_str(&tool_names_str).unwrap_or_default();
+                let healed_sig = persist_signature(raw_signature.as_deref());
+
+                if is_synthetic_tool_id(candidate) {
+                    enqueue_thinking_heal_causal_id(db_path, rec_id, candidate);
+                }
+                if let Some(ref h_sig) = healed_sig {
+                    if raw_signature.as_ref() != Some(h_sig) {
+                        enqueue_thinking_heal_signature(db_path, rec_id, h_sig);
+                    }
+                }
+
+                return Ok(Some(PersistedThinkingRecord {
+                    fingerprint: fp,
+                    thought: unpack_thought(&thought_raw),
+                    signature: healed_sig,
+                    tool_ids,
+                    tool_names,
+                    visible,
+                    context_anchor,
+                }));
+            }
         }
 
-        // 2. Track 2 (Legacy Path): 兼容旧版 primary_tool_id (走 idx_thinking_rec_tool 索引点查)
-        let mut primary_stmt = conn
-            .prepare_cached(
-                "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
-                 FROM thinking_records
-                 WHERE session_key = ?1 AND primary_tool_id = ?2
-                 ORDER BY id DESC LIMIT 1",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let mut primary_rows = primary_stmt
-            .query(params![session_key, candidate])
-            .map_err(|e| e.to_string())?;
-
-        if let Some(row) = primary_rows.next().map_err(|e| e.to_string())? {
-            let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
-            let fp: String = row.get(1).map_err(|e| e.to_string())?;
-            let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
-            let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
-            let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
-            let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
-            let visible: String = row.get(6).map_err(|e| e.to_string())?;
-            let context_anchor: String = row.get(7).map_err(|e| e.to_string())?;
-            let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
-            let tool_names: Vec<String> = serde_json::from_str(&tool_names_str).unwrap_or_default();
-            let healed_sig = persist_signature(raw_signature.as_deref());
-
-            // 3. Track 3 (In-Place Self-Healing): 若当前请求使用的是因果伪哈希 ID，顺手静默修复老数据
-            if is_synthetic_tool_id(candidate) {
-                let _ = conn.execute(
-                    "UPDATE thinking_records SET causal_tool_id = ?1 WHERE id = ?2 AND causal_tool_id IS NULL",
-                    params![candidate, rec_id],
-                );
-            }
-            if let Some(ref h_sig) = healed_sig {
-                if raw_signature.as_ref() != Some(h_sig) {
-                    let _ = conn.execute(
-                        "UPDATE thinking_records SET signature = ?1 WHERE id = ?2",
-                        params![h_sig, rec_id],
-                    );
-                }
-            }
-
-            return Ok(Some(PersistedThinkingRecord {
-                fingerprint: fp,
-                thought: unpack_thought(&thought_raw),
-                signature: healed_sig,
-                tool_ids,
-                tool_names,
-                visible,
-                context_anchor,
-            }));
-        }
-
-        // 4. Track 4 (Fallback Path): 极端情况兼容最古老旧记录 (tool_ids 列表内模糊包含)
-        let pattern = format!("%\"{}\"%", candidate);
-        let mut fallback_stmt = conn
-            .prepare_cached(
-                "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
-                 FROM thinking_records
-                 WHERE session_key = ?1 AND tool_ids LIKE ?2
-                 ORDER BY id DESC LIMIT 1",
-            )
-            .map_err(|e| e.to_string())?;
-
-        let mut fallback_rows = fallback_stmt
-            .query(params![session_key, pattern])
-            .map_err(|e| e.to_string())?;
-
-        if let Some(row) = fallback_rows.next().map_err(|e| e.to_string())? {
-            let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
-            let fp: String = row.get(1).map_err(|e| e.to_string())?;
-            let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
-            let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
-            let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
-            let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
-            let visible: String = row.get(6).map_err(|e| e.to_string())?;
-            let context_anchor: String = row.get(7).map_err(|e| e.to_string())?;
-            let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
-            let tool_names: Vec<String> = serde_json::from_str(&tool_names_str).unwrap_or_default();
-            let healed_sig = persist_signature(raw_signature.as_deref());
-
-            if is_synthetic_tool_id(candidate) {
-                let _ = conn.execute(
-                    "UPDATE thinking_records SET causal_tool_id = ?1 WHERE id = ?2 AND causal_tool_id IS NULL",
-                    params![candidate, rec_id],
-                );
-            }
-            if let Some(ref h_sig) = healed_sig {
-                if raw_signature.as_ref() != Some(h_sig) {
-                    let _ = conn.execute(
-                        "UPDATE thinking_records SET signature = ?1 WHERE id = ?2",
-                        params![h_sig, rec_id],
-                    );
-                }
-            }
-
-            return Ok(Some(PersistedThinkingRecord {
-                fingerprint: fp,
-                thought: unpack_thought(&thought_raw),
-                signature: healed_sig,
-                tool_ids,
-                tool_names,
-                visible,
-                context_anchor,
-            }));
-        }
-    }
-
-    Ok(None)
+        Ok(None)
+    })
 }
 
-/// 根据 signature 精准穿透点查历史思考（利用 idx_thinking_rec_sig 索引）
+/// 根据 signature 精准穿透点查历史思考（利用 idx_thinking_rec_sig 索引 + 只读连接池）
 pub fn load_thinking_by_signature(
     session_key: &str,
     signature: &str,
@@ -1572,54 +1868,52 @@ pub fn load_thinking_by_signature(
     if session_key.is_empty() || signature.is_empty() {
         return Ok(None);
     }
-    let conn = thinking_db()?;
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
-             FROM thinking_records
-             WHERE session_key = ?1 AND signature = ?2
-             ORDER BY id DESC LIMIT 1",
-        )
-        .map_err(|e| e.to_string())?;
+    with_thinking_read_conn(|conn, db_path| {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
+                 FROM thinking_records
+                 WHERE session_key = ?1 AND signature = ?2
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
 
-    let mut rows = stmt
-        .query(params![session_key, signature])
-        .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query(params![session_key, signature])
+            .map_err(|e| e.to_string())?;
 
-    if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-        let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
-        let fp: String = row.get(1).map_err(|e| e.to_string())?;
-        let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
-        let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
-        let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
-        let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
-        let visible: String = row.get(6).map_err(|e| e.to_string())?;
-        let context_anchor: String = row.get(7).map_err(|e| e.to_string())?;
-        let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
-        let tool_names: Vec<String> = serde_json::from_str(&tool_names_str).unwrap_or_default();
-        let healed_sig = persist_signature(raw_signature.as_deref());
+        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
+            let fp: String = row.get(1).map_err(|e| e.to_string())?;
+            let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
+            let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+            let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
+            let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
+            let visible: String = row.get(6).map_err(|e| e.to_string())?;
+            let context_anchor: String = row.get(7).map_err(|e| e.to_string())?;
+            let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
+            let tool_names: Vec<String> = serde_json::from_str(&tool_names_str).unwrap_or_default();
+            let healed_sig = persist_signature(raw_signature.as_deref());
 
-        if let Some(ref h_sig) = healed_sig {
-            if raw_signature.as_ref() != Some(h_sig) {
-                let _ = conn.execute(
-                    "UPDATE thinking_records SET signature = ?1 WHERE id = ?2",
-                    params![h_sig, rec_id],
-                );
+            if let Some(ref h_sig) = healed_sig {
+                if raw_signature.as_ref() != Some(h_sig) {
+                    enqueue_thinking_heal_signature(db_path, rec_id, h_sig);
+                }
             }
-        }
 
-        Ok(Some(PersistedThinkingRecord {
-            fingerprint: fp,
-            thought: unpack_thought(&thought_raw),
-            signature: healed_sig,
-            tool_ids,
-            tool_names,
-            visible,
-            context_anchor,
-        }))
-    } else {
-        Ok(None)
-    }
+            Ok(Some(PersistedThinkingRecord {
+                fingerprint: fp,
+                thought: unpack_thought(&thought_raw),
+                signature: healed_sig,
+                tool_ids,
+                tool_names,
+                visible,
+                context_anchor,
+            }))
+        } else {
+            Ok(None)
+        }
+    })
 }
 
 /// 为 UI 展示层兜底提供：按会话查找最新记录中的权威签名 (支持带租户前缀的容错匹配)
@@ -1703,7 +1997,7 @@ pub fn load_thinking_by_fingerprint(
     load_thinking_by_fingerprint_with_anchor(session_key, fingerprint, None)
 }
 
-/// 根据 fingerprint 与可选的前置因果锚点精准穿透点查纯文本历史思考
+/// 根据 fingerprint 与可选的前置因果锚点精准穿透点查纯文本历史思考（只读连接池）
 pub fn load_thinking_by_fingerprint_with_anchor(
     session_key: &str,
     fingerprint: &str,
@@ -1712,65 +2006,83 @@ pub fn load_thinking_by_fingerprint_with_anchor(
     if session_key.is_empty() || fingerprint.is_empty() {
         return Ok(None);
     }
-    let conn = thinking_db()?;
     let anchor_norm = normalize_context_anchor_opt(context_anchor);
 
-    let decode_row = |row: &rusqlite::Row<'_>| -> Result<(i64, PersistedThinkingRecord, Option<String>), String> {
-        let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
-        let fp: String = row.get(1).map_err(|e| e.to_string())?;
-        let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
-        let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
-        let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
-        let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
-        let visible: String = row.get(6).map_err(|e| e.to_string())?;
-        let row_anchor: String = row.get(7).map_err(|e| e.to_string())?;
-        let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
-        let tool_names: Vec<String> = serde_json::from_str(&tool_names_str).unwrap_or_default();
-        let healed_sig = persist_signature(raw_signature.as_deref());
-        Ok((
-            rec_id,
-            PersistedThinkingRecord {
-                fingerprint: fp,
-                thought: unpack_thought(&thought_raw),
-                signature: healed_sig,
-                tool_ids,
-                tool_names,
-                visible,
-                context_anchor: row_anchor,
-            },
-            raw_signature,
-        ))
-    };
-
-    let matched = if let Some(anchor) = anchor_norm {
-        let exact = {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
-                     FROM thinking_records
-                     WHERE session_key = ?1 AND fingerprint = ?2 AND context_anchor = ?3
-                     ORDER BY id DESC LIMIT 1",
-                )
-                .map_err(|e| e.to_string())?;
-            let mut rows = stmt
-                .query(params![session_key, fingerprint, anchor])
-                .map_err(|e| e.to_string())?;
-            if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-                Some(decode_row(row)?)
-            } else {
-                None
-            }
+    with_thinking_read_conn(|conn, db_path| {
+        let decode_row = |row: &rusqlite::Row<'_>| -> Result<(i64, PersistedThinkingRecord, Option<String>), String> {
+            let rec_id: i64 = row.get(0).map_err(|e| e.to_string())?;
+            let fp: String = row.get(1).map_err(|e| e.to_string())?;
+            let thought_raw: Vec<u8> = row.get(2).map_err(|e| e.to_string())?;
+            let raw_signature: Option<String> = row.get(3).map_err(|e| e.to_string())?;
+            let tool_ids_str: String = row.get(4).map_err(|e| e.to_string())?;
+            let tool_names_str: String = row.get(5).map_err(|e| e.to_string())?;
+            let visible: String = row.get(6).map_err(|e| e.to_string())?;
+            let row_anchor: String = row.get(7).map_err(|e| e.to_string())?;
+            let tool_ids: Vec<String> = serde_json::from_str(&tool_ids_str).unwrap_or_default();
+            let tool_names: Vec<String> = serde_json::from_str(&tool_names_str).unwrap_or_default();
+            let healed_sig = persist_signature(raw_signature.as_deref());
+            Ok((
+                rec_id,
+                PersistedThinkingRecord {
+                    fingerprint: fp,
+                    thought: unpack_thought(&thought_raw),
+                    signature: healed_sig,
+                    tool_ids,
+                    tool_names,
+                    visible,
+                    context_anchor: row_anchor,
+                },
+                raw_signature,
+            ))
         };
-        if exact.is_some() {
-            exact
+
+        let matched = if let Some(anchor) = anchor_norm {
+            let exact = {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
+                         FROM thinking_records
+                         WHERE session_key = ?1 AND fingerprint = ?2 AND context_anchor = ?3
+                         ORDER BY id DESC LIMIT 1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut rows = stmt
+                    .query(params![session_key, fingerprint, anchor])
+                    .map_err(|e| e.to_string())?;
+                if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    Some(decode_row(row)?)
+                } else {
+                    None
+                }
+            };
+            if exact.is_some() {
+                exact
+            } else {
+                // 仅回退匹配未绑定因果锚点（旧版或 root）的记录，绝不跨轮借用绑定了其他因果锚点的记录
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
+                         FROM thinking_records
+                         WHERE session_key = ?1 AND fingerprint = ?2
+                           AND (context_anchor IS NULL OR context_anchor = '' OR context_anchor = 'root')
+                         ORDER BY id DESC LIMIT 1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut rows = stmt
+                    .query(params![session_key, fingerprint])
+                    .map_err(|e| e.to_string())?;
+                if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                    Some(decode_row(row)?)
+                } else {
+                    None
+                }
+            }
         } else {
-            // 仅回退匹配未绑定因果锚点（旧版或 root）的记录，绝不跨轮借用绑定了其他因果锚点的记录
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
                      FROM thinking_records
                      WHERE session_key = ?1 AND fingerprint = ?2
-                       AND (context_anchor IS NULL OR context_anchor = '' OR context_anchor = 'root')
                      ORDER BY id DESC LIMIT 1",
                 )
                 .map_err(|e| e.to_string())?;
@@ -1782,39 +2094,19 @@ pub fn load_thinking_by_fingerprint_with_anchor(
             } else {
                 None
             }
-        }
-    } else {
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT id, fingerprint, thought, signature, tool_ids, tool_names, visible, COALESCE(context_anchor, 'root')
-                 FROM thinking_records
-                 WHERE session_key = ?1 AND fingerprint = ?2
-                 ORDER BY id DESC LIMIT 1",
-            )
-            .map_err(|e| e.to_string())?;
-        let mut rows = stmt
-            .query(params![session_key, fingerprint])
-            .map_err(|e| e.to_string())?;
-        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
-            Some(decode_row(row)?)
-        } else {
-            None
-        }
-    };
+        };
 
-    if let Some((rec_id, rec, raw_signature)) = matched {
-        if let Some(ref h_sig) = rec.signature {
-            if raw_signature.as_ref() != Some(h_sig) {
-                let _ = conn.execute(
-                    "UPDATE thinking_records SET signature = ?1 WHERE id = ?2",
-                    params![h_sig, rec_id],
-                );
+        if let Some((rec_id, rec, raw_signature)) = matched {
+            if let Some(ref h_sig) = rec.signature {
+                if raw_signature.as_ref() != Some(h_sig) {
+                    enqueue_thinking_heal_signature(db_path, rec_id, h_sig);
+                }
             }
+            Ok(Some(rec))
+        } else {
+            Ok(None)
         }
-        Ok(Some(rec))
-    } else {
-        Ok(None)
-    }
+    })
 }
 
 pub fn touch_thinking_session(session_key: &str) -> Result<usize, String> {
@@ -1822,6 +2114,10 @@ pub fn touch_thinking_session(session_key: &str) -> Result<usize, String> {
         return Ok(0);
     }
     let conn = thinking_db()?;
+    touch_thinking_session_on_conn(&conn, session_key)
+}
+
+fn touch_thinking_session_on_conn(conn: &Connection, session_key: &str) -> Result<usize, String> {
     let now = chrono::Utc::now().timestamp_millis();
     // Touch a 1-row session table. Never UPDATE thinking_records here — that
     // rewrites every thought/visible TEXT blob for the session.
