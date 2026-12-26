@@ -114,7 +114,15 @@ async fn update_account_json(
 ) -> Result<(), String> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
+        // 严格遵循两级锁序：ACCOUNT_INDEX_LOCK -> ACCOUNT_FILE_LOCKS[account_id]
         let _account_write = crate::modules::account::lock_account_file_updates()?;
+        let file_lock = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(crate::modules::account::get_account_lock);
+        let _file_guard = file_lock
+            .as_ref()
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
         let raw = std::fs::read_to_string(&path).map_err(|e| format!("读取文件失败: {}", e))?;
         let mut content: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("解析 JSON 失败: {}", e))?;
@@ -4951,10 +4959,9 @@ impl TokenManager {
         let scheduling = self.sticky_config.read().await.clone();
         use crate::proxy::sticky_config::SchedulingMode;
 
-        // 【新增】检查配额保护是否启用（如果关闭，则忽略 protected_models 检查）
-        let quota_protection_enabled = crate::modules::config::load_app_config()
-            .map(|cfg| cfg.quota_protection.enabled)
-            .unwrap_or(false);
+        // 【新增】检查配额保护是否启用（使用内存热配置快照，避免 Tokio 热路径每次请求同步读盘）
+        let quota_protection_enabled =
+            crate::modules::config::get_hot_runtime_config().quota_protection_enabled;
 
         // ===== [FIX #820] 固定账号模式：优先使用指定账号 =====
         let preferred_id = self.preferred_account_id.read().await.clone();
@@ -6010,9 +6017,12 @@ impl TokenManager {
             .data_dir
             .join("accounts")
             .join(format!("{}.json", account_id));
+        // 严格遵循两级锁序：ACCOUNT_INDEX_LOCK -> ACCOUNT_FILE_LOCKS[account_id]
         let Ok(_account_write) = crate::modules::account::lock_account_file_updates() else {
             return false;
         };
+        let file_lock = crate::modules::account::get_account_lock(account_id);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return false;
         };
@@ -6512,10 +6522,9 @@ impl TokenManager {
     /// }
     /// ```
     pub async fn has_available_account(&self, _quota_group: &str, target_model: &str) -> bool {
-        // 检查配额保护是否启用
-        let quota_protection_enabled = crate::modules::config::load_app_config()
-            .map(|cfg| cfg.quota_protection.enabled)
-            .unwrap_or(false);
+        // 检查配额保护是否启用（使用内存热配置快照，避免 Tokio 热路径每次同步读盘）
+        let quota_protection_enabled =
+            crate::modules::config::get_hot_runtime_config().quota_protection_enabled;
 
         let normalized_target =
             crate::proxy::common::model_mapping::normalize_to_standard_id(target_model)
@@ -7562,6 +7571,10 @@ impl TokenManager {
                 .join(format!("{}.json", account_id))
         };
 
+        // 严格维持两级锁序 ACCOUNT_INDEX_LOCK (调用方已持有) -> ACCOUNT_FILE_LOCKS[account_id]
+        let file_lock = crate::modules::account::get_account_lock(account_id);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return;
         };
@@ -7616,6 +7629,8 @@ impl TokenManager {
         let Ok(_account_write) = crate::modules::account::lock_account_file_updates() else {
             return;
         };
+        let file_lock = crate::modules::account::get_account_lock(account_id);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
