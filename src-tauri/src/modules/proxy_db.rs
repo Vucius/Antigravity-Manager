@@ -319,6 +319,7 @@ static THINKING_READ_POOL: OnceLock<Mutex<Option<Arc<ThinkingReadPool>>>> = Once
 
 enum ThinkingWriteCmd {
     SaveRecord {
+        epoch: u64,
         db_path: PathBuf,
         session_key: String,
         fingerprint: String,
@@ -330,15 +331,18 @@ enum ThinkingWriteCmd {
         context_anchor: Option<String>,
     },
     TouchSession {
+        epoch: u64,
         db_path: PathBuf,
         session_key: String,
     },
     HealCausalId {
+        epoch: u64,
         db_path: PathBuf,
         rec_id: i64,
         causal_id: String,
     },
     HealSignature {
+        epoch: u64,
         db_path: PathBuf,
         rec_id: i64,
         signature: String,
@@ -348,6 +352,9 @@ enum ThinkingWriteCmd {
 
 static THINKING_WRITE_TX: OnceLock<std::sync::mpsc::SyncSender<ThinkingWriteCmd>> = OnceLock::new();
 static PENDING_THINKING_WRITES: AtomicUsize = AtomicUsize::new(0);
+/// Monotonic clear epoch: bumped by `clear_all_thinking_data()` so any in-flight
+/// `enqueue_*` command captured before a clear is skipped instead of resurrecting deleted rows.
+static THINKING_CLEAR_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn thinking_writer_tx() -> &'static std::sync::mpsc::SyncSender<ThinkingWriteCmd> {
     THINKING_WRITE_TX.get_or_init(|| {
@@ -364,6 +371,7 @@ fn run_thinking_writer_loop(rx: std::sync::mpsc::Receiver<ThinkingWriteCmd>) {
     while let Ok(cmd) = rx.recv() {
         match cmd {
             ThinkingWriteCmd::SaveRecord {
+                epoch,
                 db_path,
                 session_key,
                 fingerprint,
@@ -374,59 +382,116 @@ fn run_thinking_writer_loop(rx: std::sync::mpsc::Receiver<ThinkingWriteCmd>) {
                 visible,
                 context_anchor,
             } => {
-                if let Ok(conn) = thinking_db_at_raw(&db_path) {
-                    if let Err(e) = save_thinking_record_on_conn(
-                        &conn,
-                        &session_key,
-                        &fingerprint,
-                        &thought,
-                        signature.as_deref(),
-                        &tool_ids,
-                        &tool_names,
-                        &visible,
-                        context_anchor.as_deref(),
-                    ) {
-                        tracing::debug!(
-                            "[ThinkingWriter] Failed async save for {}: {}",
-                            session_key,
-                            e
-                        );
+                if epoch >= THINKING_CLEAR_EPOCH.load(Ordering::Acquire) {
+                    match thinking_db_at_raw(&db_path) {
+                        Ok(conn) => {
+                            // Double-check clear epoch after acquiring THINKING_DB lock so a clear
+                            // running concurrently with our command cannot be resurrected.
+                            if epoch >= THINKING_CLEAR_EPOCH.load(Ordering::Acquire) {
+                                if let Err(e) = save_thinking_record_on_conn(
+                                    &conn,
+                                    &session_key,
+                                    &fingerprint,
+                                    &thought,
+                                    signature.as_deref(),
+                                    &tool_ids,
+                                    &tool_names,
+                                    &visible,
+                                    context_anchor.as_deref(),
+                                ) {
+                                    tracing::debug!(
+                                        "[ThinkingWriter] Failed async save for {}: {}",
+                                        session_key,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "[ThinkingWriter] Failed to open thinking db for save ({}): {}",
+                                db_path.display(),
+                                e
+                            );
+                        }
                     }
                 }
                 PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
             }
             ThinkingWriteCmd::TouchSession {
+                epoch,
                 db_path,
                 session_key,
             } => {
-                if let Ok(conn) = thinking_db_at_raw(&db_path) {
-                    let _ = touch_thinking_session_on_conn(&conn, &session_key);
+                if epoch >= THINKING_CLEAR_EPOCH.load(Ordering::Acquire) {
+                    match thinking_db_at_raw(&db_path) {
+                        Ok(conn) => {
+                            if epoch >= THINKING_CLEAR_EPOCH.load(Ordering::Acquire) {
+                                let _ = touch_thinking_session_on_conn(&conn, &session_key);
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "[ThinkingWriter] Failed to open thinking db for touch ({}): {}",
+                                db_path.display(),
+                                e
+                            );
+                        }
+                    }
                 }
                 PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
             }
             ThinkingWriteCmd::HealCausalId {
+                epoch,
                 db_path,
                 rec_id,
                 causal_id,
             } => {
-                if let Ok(conn) = thinking_db_at_raw(&db_path) {
-                    let _ = conn.execute(
-                        "UPDATE thinking_records SET causal_tool_id = ?1 WHERE id = ?2 AND causal_tool_id IS NULL",
-                        params![causal_id, rec_id],
-                    );
+                if epoch >= THINKING_CLEAR_EPOCH.load(Ordering::Acquire) {
+                    match thinking_db_at_raw(&db_path) {
+                        Ok(conn) => {
+                            if epoch >= THINKING_CLEAR_EPOCH.load(Ordering::Acquire) {
+                                let _ = conn.execute(
+                                    "UPDATE thinking_records SET causal_tool_id = ?1 WHERE id = ?2 AND causal_tool_id IS NULL",
+                                    params![causal_id, rec_id],
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "[ThinkingWriter] Failed to open thinking db for heal_causal_id ({}): {}",
+                                db_path.display(),
+                                e
+                            );
+                        }
+                    }
                 }
                 PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
             }
             ThinkingWriteCmd::HealSignature {
+                epoch,
                 db_path,
                 rec_id,
                 signature,
             } => {
-                if let Ok(conn) = thinking_db_at_raw(&db_path) {
-                    let _ = conn.execute(
-                        "UPDATE thinking_records SET signature = ?1 WHERE id = ?2",
-                        params![signature, rec_id],
-                    );
+                if epoch >= THINKING_CLEAR_EPOCH.load(Ordering::Acquire) {
+                    match thinking_db_at_raw(&db_path) {
+                        Ok(conn) => {
+                            if epoch >= THINKING_CLEAR_EPOCH.load(Ordering::Acquire) {
+                                let _ = conn.execute(
+                                    "UPDATE thinking_records SET signature = ?1 WHERE id = ?2",
+                                    params![signature, rec_id],
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "[ThinkingWriter] Failed to open thinking db for heal_signature ({}): {}",
+                                db_path.display(),
+                                e
+                            );
+                        }
+                    }
                 }
                 PENDING_THINKING_WRITES.fetch_sub(1, Ordering::Release);
             }
@@ -438,7 +503,7 @@ fn run_thinking_writer_loop(rx: std::sync::mpsc::Receiver<ThinkingWriteCmd>) {
 }
 
 /// 若后台 `ag-thinking-writer` 尚有未落盘写入，则等待其排空以保证读后写与删除顺序严格线性一致；
-/// 稳态空闲时仅做一次无锁原子读（零开销）。
+/// 稳态空闲时仅做一次无锁原子读（零开销）。全链路（入队 + 等待 ACK）均受 5 秒上限约束，永不无限阻塞。
 pub fn flush_thinking_writes() {
     if PENDING_THINKING_WRITES.load(Ordering::Acquire) == 0 {
         return;
@@ -446,9 +511,28 @@ pub fn flush_thinking_writes() {
     let Some(tx) = THINKING_WRITE_TX.get() else {
         return;
     };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
-    if tx.send(ThinkingWriteCmd::Flush(ack_tx)).is_ok() {
-        let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(5));
+    let mut cmd = ThinkingWriteCmd::Flush(ack_tx);
+    loop {
+        match tx.try_send(cmd) {
+            Ok(()) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    let _ = ack_rx.recv_timeout(remaining);
+                }
+                return;
+            }
+            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!("[ThinkingWriter] Timed out enqueueing Flush barrier");
+                    return;
+                }
+                cmd = returned;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+        }
     }
 }
 
@@ -470,7 +554,9 @@ pub fn enqueue_thinking_save_with_anchor(
     let Ok(db_path) = get_thinking_db_path() else {
         return;
     };
+    let epoch = THINKING_CLEAR_EPOCH.load(Ordering::Acquire);
     let cmd = ThinkingWriteCmd::SaveRecord {
+        epoch,
         db_path,
         session_key: session_key.to_string(),
         fingerprint: fingerprint.to_string(),
@@ -500,7 +586,9 @@ pub fn enqueue_touch_thinking_session(session_key: &str) {
     let Ok(db_path) = get_thinking_db_path() else {
         return;
     };
+    let epoch = THINKING_CLEAR_EPOCH.load(Ordering::Acquire);
     let cmd = ThinkingWriteCmd::TouchSession {
+        epoch,
         db_path,
         session_key: session_key.to_string(),
     };
@@ -511,7 +599,9 @@ pub fn enqueue_touch_thinking_session(session_key: &str) {
 }
 
 fn enqueue_thinking_heal_causal_id(db_path: &PathBuf, rec_id: i64, causal_id: &str) {
+    let epoch = THINKING_CLEAR_EPOCH.load(Ordering::Acquire);
     let cmd = ThinkingWriteCmd::HealCausalId {
+        epoch,
         db_path: db_path.clone(),
         rec_id,
         causal_id: causal_id.to_string(),
@@ -523,7 +613,9 @@ fn enqueue_thinking_heal_causal_id(db_path: &PathBuf, rec_id: i64, causal_id: &s
 }
 
 fn enqueue_thinking_heal_signature(db_path: &PathBuf, rec_id: i64, signature: &str) {
+    let epoch = THINKING_CLEAR_EPOCH.load(Ordering::Acquire);
     let cmd = ThinkingWriteCmd::HealSignature {
+        epoch,
         db_path: db_path.clone(),
         rec_id,
         signature: signature.to_string(),
@@ -569,11 +661,26 @@ fn thinking_db() -> Result<ThinkingDbGuard, String> {
 }
 
 fn thinking_read_pool(db_path: &PathBuf) -> Result<Arc<ThinkingReadPool>, String> {
-    if !db_path.exists() {
-        // 确保库文件与 schema 已创建，再建立只读连接池
+    let pool_size = crate::proxy::cache_profile().read_pool_size.max(2);
+    // Fast path: pool already initialized for this exact db_path & size
+    {
+        let guard = THINKING_READ_POOL
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pool) = guard.as_ref() {
+            if &pool.path == db_path && pool.conns.len() == pool_size {
+                return Ok(Arc::clone(pool));
+            }
+        }
+    }
+
+    // Slow path (once per data_dir): ALWAYS ensure WAL pragmas & schema migrations have run
+    // before opening read-only connections — even when an older thinking_store.db already exists.
+    {
         let _ = thinking_db_at_raw(db_path)?;
     }
-    let pool_size = crate::proxy::cache_profile().read_pool_size.max(2);
+
     let mut guard = THINKING_READ_POOL
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -2280,8 +2387,12 @@ pub fn clear_thinking_signatures_for_session(session_key: &str) -> Result<usize,
 /// 全量清空思考块数据库 (仅清空 thinking_records / thinking_sessions / tool_signatures，绝不触碰 request_logs 日志)
 pub fn clear_all_thinking_data() -> Result<usize, String> {
     let mut total_deleted = 0;
+    // 先提升清空世代号：任何在清空前捕获 epoch 的并发异步写入都将自动跳过，防止跨线程复活
+    THINKING_CLEAR_EPOCH.fetch_add(1, Ordering::AcqRel);
     // 1. 清空 thinking_store.db 中的记录与会话
     let conn = thinking_db()?;
+    // 在持有 THINKING_DB 写锁后再次提升世代号，与后台 writer 的持锁双检形成严格串行边界
+    THINKING_CLEAR_EPOCH.fetch_add(1, Ordering::AcqRel);
     let deleted = conn
         .execute("DELETE FROM thinking_records", [])
         .map_err(|e| e.to_string())?;

@@ -7571,6 +7571,10 @@ impl TokenManager {
                 .join(format!("{}.json", account_id))
         };
 
+        // 严格维持两级锁序 ACCOUNT_INDEX_LOCK (调用方已持有) -> ACCOUNT_FILE_LOCKS[account_id]
+        let file_lock = crate::modules::account::get_account_lock(account_id);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         let Ok(raw) = std::fs::read_to_string(&path) else {
             return;
         };
@@ -7625,6 +7629,8 @@ impl TokenManager {
         let Ok(_account_write) = crate::modules::account::lock_account_file_updates() else {
             return;
         };
+        let file_lock = crate::modules::account::get_account_lock(account_id);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
@@ -8224,13 +8230,17 @@ impl TokenManager {
                     impl Drop for ProbeCompletionGuard {
                         fn drop(&mut self) {
                             if !self.completed {
-                                tracing::warn!(
-                                    "⚠️ [QoS Probe] Probe task for account {} (Level {}) aborted unexpectedly; escalating back to jail to prevent Probing blackhole.",
-                                    self.account_id,
-                                    self.level
-                                );
-                                self.guardian
-                                    .mark_probe_failed(&self.account_id, self.level);
+                                if self
+                                    .guardian
+                                    .finish_probe_failed(&self.account_id, self.level)
+                                    .is_some()
+                                {
+                                    tracing::warn!(
+                                        "⚠️ [QoS Probe] Probe task for account {} (Level {}) aborted unexpectedly; escalating back to jail to prevent Probing blackhole.",
+                                        self.account_id,
+                                        self.level
+                                    );
+                                }
                             }
                         }
                     }
@@ -8250,12 +8260,13 @@ impl TokenManager {
                     let probe_res = Self::send_pure_hello_probe_internal(&token).await;
                     match probe_res {
                         Ok(ttft_ms) if ttft_ms < 8000.0 => {
-                            tracing::info!(
-                                "🎉 [QoS Probe] Account {} PASSED probe ({:.2}s < 8s)! Moving to Half-Open probation.",
-                                account_id,
-                                ttft_ms / 1000.0
-                            );
-                            guardian.mark_probe_passed(&account_id, level);
+                            if guardian.finish_probe_passed(&account_id, level) {
+                                tracing::info!(
+                                    "🎉 [QoS Probe] Account {} PASSED probe ({:.2}s < 8s)! Moving to Half-Open probation.",
+                                    account_id,
+                                    ttft_ms / 1000.0
+                                );
+                            }
                             completion_guard.completed = true;
                         }
                         Ok(ttft_ms) => {
@@ -8264,14 +8275,16 @@ impl TokenManager {
                                 account_id,
                                 ttft_ms / 1000.0
                             );
-                            let (next_lv, wait) = guardian.mark_probe_failed(&account_id, level);
+                            let escalated = guardian.finish_probe_failed(&account_id, level);
                             completion_guard.completed = true;
-                            tracing::warn!(
-                                "Account {} escalated to Level {} (wait {:?})",
-                                account_id,
-                                next_lv,
-                                wait
-                            );
+                            if let Some((next_lv, wait)) = escalated {
+                                tracing::warn!(
+                                    "Account {} escalated to Level {} (wait {:?})",
+                                    account_id,
+                                    next_lv,
+                                    wait
+                                );
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -8279,14 +8292,16 @@ impl TokenManager {
                                 account_id,
                                 err
                             );
-                            let (next_lv, wait) = guardian.mark_probe_failed(&account_id, level);
+                            let escalated = guardian.finish_probe_failed(&account_id, level);
                             completion_guard.completed = true;
-                            tracing::warn!(
-                                "Account {} escalated to Level {} (wait {:?})",
-                                account_id,
-                                next_lv,
-                                wait
-                            );
+                            if let Some((next_lv, wait)) = escalated {
+                                tracing::warn!(
+                                    "Account {} escalated to Level {} (wait {:?})",
+                                    account_id,
+                                    next_lv,
+                                    wait
+                                );
+                            }
                         }
                     }
                 });

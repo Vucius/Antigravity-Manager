@@ -3301,7 +3301,7 @@ pub async fn handle_messages(
             if request_for_body.model.contains("claude-") {
                 let without_thinking = request_for_body.model.replace("-thinking", "");
                 request_for_body.model =
-                    crate::proxy::common::model_mapping::canonicalize_claude_client_model_id(
+                    crate::proxy::common::model_mapping::strip_claude_snapshot_suffix(
                         &without_thinking,
                     );
             }

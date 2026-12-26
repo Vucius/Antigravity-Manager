@@ -120,6 +120,24 @@ pub fn canonicalize_claude_client_model_id(input: &str) -> String {
     out
 }
 
+/// 规范化 Claude 客户端模型 ID 并剥离末尾快照日期（`-YYYYMMDD`）或 `-latest` 后缀。
+/// 用于 400 签名降级重试等需要退回基准族名而不硬编码具体版本号的路径。
+pub fn strip_claude_snapshot_suffix(input: &str) -> String {
+    let canonical = canonicalize_claude_client_model_id(input);
+    if !canonical.contains("claude") {
+        return canonical;
+    }
+    if let Some(base) = canonical.strip_suffix("-latest") {
+        return base.to_string();
+    }
+    if let Some((base, tail)) = canonical.rsplit_once('-') {
+        if tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return base.to_string();
+        }
+    }
+    canonical
+}
+
 /// Map model names to canonical upstream model IDs (zero legacy hardcoding)
 pub fn map_claude_model_to_gemini(input: &str) -> String {
     let canonical = canonicalize_claude_client_model_id(input);
@@ -2573,5 +2591,29 @@ mod tests {
                 Some("target-o")
             );
         }
+    }
+
+    #[test]
+    fn strip_claude_snapshot_suffix_handles_dates_and_latest_version_agnostically() {
+        assert_eq!(
+            strip_claude_snapshot_suffix("claude-sonnet-4-6-20260514"),
+            "claude-sonnet-4-6"
+        );
+        assert_eq!(
+            strip_claude_snapshot_suffix("claude-opus-4.6-20260514"),
+            "claude-opus-4-6"
+        );
+        assert_eq!(
+            strip_claude_snapshot_suffix("claude-sonnet-4-6-latest"),
+            "claude-sonnet-4-6"
+        );
+        assert_eq!(
+            strip_claude_snapshot_suffix("claude-sonnet-4-6"),
+            "claude-sonnet-4-6"
+        );
+        assert_eq!(
+            strip_claude_snapshot_suffix("gemini-2.5-pro-20260514"),
+            "gemini-2.5-pro-20260514"
+        );
     }
 }

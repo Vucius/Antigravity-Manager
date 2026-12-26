@@ -33,12 +33,20 @@ impl HotRuntimeConfig {
 }
 
 static HOT_RUNTIME_CONFIG: Lazy<
-    parking_lot::RwLock<Option<(std::path::PathBuf, HotRuntimeConfig)>>,
+    parking_lot::RwLock<Option<(std::path::PathBuf, u64, HotRuntimeConfig)>>,
 > = Lazy::new(|| parking_lot::RwLock::new(None));
 
-fn publish_hot_runtime_config(data_dir: &std::path::Path, cfg: &AppConfig) {
+fn publish_hot_runtime_config(data_dir: &std::path::Path, cfg: &AppConfig, force: bool) {
     let snapshot = HotRuntimeConfig::from_app_config(cfg);
-    *HOT_RUNTIME_CONFIG.write() = Some((data_dir.to_path_buf(), snapshot));
+    let mut guard = HOT_RUNTIME_CONFIG.write();
+    if !force {
+        if let Some((cached_dir, cached_rev, _)) = guard.as_ref() {
+            if cached_dir == data_dir && cfg.config_revision < *cached_rev {
+                return;
+            }
+        }
+    }
+    *guard = Some((data_dir.to_path_buf(), cfg.config_revision, snapshot));
 }
 
 /// 获取当前数据目录对应的内存热配置快照（命中时零磁盘 I/O、零 `CONFIG_WRITE_LOCK` 竞争）。
@@ -48,18 +56,14 @@ pub fn get_hot_runtime_config() -> HotRuntimeConfig {
     };
     {
         let guard = HOT_RUNTIME_CONFIG.read();
-        if let Some((cached_dir, snapshot)) = guard.as_ref() {
+        if let Some((cached_dir, _, snapshot)) = guard.as_ref() {
             if cached_dir == &data_dir {
                 return snapshot.clone();
             }
         }
     }
     match load_app_config() {
-        Ok(cfg) => {
-            let snapshot = HotRuntimeConfig::from_app_config(&cfg);
-            *HOT_RUNTIME_CONFIG.write() = Some((data_dir, snapshot.clone()));
-            snapshot
-        }
+        Ok(cfg) => HotRuntimeConfig::from_app_config(&cfg),
         Err(_) => HotRuntimeConfig::from_app_config(&AppConfig::new()),
     }
 }
@@ -153,7 +157,7 @@ fn load_app_config_unlocked(auto_persist_on_change: bool) -> Result<AppConfig, S
         }
     }
 
-    publish_hot_runtime_config(&data_dir, &config);
+    publish_hot_runtime_config(&data_dir, &config, true);
     Ok(config)
 }
 
@@ -182,7 +186,7 @@ pub fn load_app_config() -> Result<AppConfig, String> {
         return load_app_config_unlocked(true);
     }
 
-    publish_hot_runtime_config(&data_dir, &config);
+    publish_hot_runtime_config(&data_dir, &config, false);
     Ok(config)
 }
 
@@ -508,7 +512,7 @@ fn save_app_config_unlocked(config: &mut AppConfig) -> Result<(), String> {
 
     crate::utils::fs::write_atomic(&config_path, content.as_bytes())
         .map_err(|e| format!("failed_to_save_config: {}", e))?;
-    publish_hot_runtime_config(&data_dir, config);
+    publish_hot_runtime_config(&data_dir, config, true);
     Ok(())
 }
 

@@ -113,10 +113,51 @@ where
         let conn = open_write_db(&db_path)?;
         *guard = Some((db_path, conn));
     }
-    let (_, conn) = guard
-        .as_mut()
-        .ok_or_else(|| "token stats write connection unavailable".to_string())?;
-    f(conn)
+    let result = {
+        let (_, conn) = guard
+            .as_mut()
+            .ok_or_else(|| "token stats write connection unavailable".to_string())?;
+        f(conn)
+    };
+    // Evict broken/unlinked handle immediately so subsequent writes self-heal
+    if result.is_err() {
+        *guard = None;
+    }
+    result
+}
+
+/// 原子清空并重建 `token_stats.db`：全程持有 `TOKEN_STATS_WRITE_DB` 互斥锁，
+/// 先释放写连接、同步清理 `.db` / `-wal` / `-shm` 伴生文件，再重新初始化表结构，
+/// 消除并发 `record_usage()` 在空窗期建出无表空库或触发 WAL 损坏的竞态。
+pub fn clear_db() -> Result<(), String> {
+    let db_path = get_db_path()?;
+    let slot = TOKEN_STATS_WRITE_DB.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let target = if suffix.is_empty() {
+            db_path.clone()
+        } else {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            PathBuf::from(os)
+        };
+        if let Err(e) = std::fs::remove_file(&target) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    "[TokenStats] Failed to remove {} during clear_db: {}",
+                    target.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    let conn = open_write_db(&db_path)?;
+    init_db_on_conn(&conn)?;
+    *guard = Some((db_path, conn));
+    Ok(())
 }
 
 /// 打开只读/查询连接：WAL 模式由 `init_db` / 写连接持久化在库头中，
@@ -140,10 +181,17 @@ fn add_column_if_missing(conn: &Connection, table: &str, column_def: &str) -> Re
 
 /// Initialize the token stats database
 pub fn init_db() -> Result<(), String> {
-    reset_write_connection();
     let db_path = get_db_path()?;
+    let slot = TOKEN_STATS_WRITE_DB.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
     let conn = open_write_db(&db_path)?;
+    init_db_on_conn(&conn)?;
+    *guard = Some((db_path, conn));
+    Ok(())
+}
 
+fn init_db_on_conn(conn: &Connection) -> Result<(), String> {
     // Create main usage table
     conn.execute(
         "CREATE TABLE IF NOT EXISTS token_usage (
@@ -2608,5 +2656,47 @@ mod tests {
         assert_eq!(raw_count, 200);
         assert_eq!(hourly_count, raw_count);
         assert_eq!(hourly_total, raw_total);
+    }
+
+    #[test]
+    fn clear_db_atomically_resets_and_allows_immediate_writes() {
+        let _guard = crate::modules::config::TestDataDirGuard::new("token_stats_clear_atomic");
+        init_db().expect("init isolated token_stats db");
+        record_usage(
+            "clear@example.com",
+            "gemini-3-flash",
+            Some("gemini-3-flash"),
+            100,
+            50,
+            0,
+            0,
+            None,
+        )
+        .expect("initial write");
+
+        clear_db().expect("atomic clear_db must succeed");
+
+        let conn = connect_db().expect("connect after clear");
+        let count_after_clear: i64 = conn
+            .query_row("SELECT COUNT(*) FROM token_usage", [], |r| r.get(0))
+            .expect("query count after clear");
+        assert_eq!(count_after_clear, 0);
+
+        record_usage(
+            "clear@example.com",
+            "gemini-3-flash",
+            Some("gemini-3-flash"),
+            200,
+            100,
+            0,
+            0,
+            None,
+        )
+        .expect("write immediately after clear_db must succeed");
+
+        let count_after_write: i64 = conn
+            .query_row("SELECT COUNT(*) FROM token_usage", [], |r| r.get(0))
+            .expect("query count after write");
+        assert_eq!(count_after_write, 1);
     }
 }

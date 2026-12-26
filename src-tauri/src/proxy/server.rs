@@ -3833,20 +3833,16 @@ async fn admin_get_token_stats_account_trend_daily(
 }
 
 async fn admin_clear_token_stats() -> impl IntoResponse {
-    let res = tokio::task::spawn_blocking(|| {
-        // 先关闭持久化写连接，确保各平台（尤其 Windows）安全删库重建
-        token_stats::reset_write_connection();
-        if let Ok(path) = token_stats::get_db_path() {
-            let _ = std::fs::remove_file(path);
-        }
-        let _ = token_stats::init_db();
-    })
-    .await;
+    let res = tokio::task::spawn_blocking(token_stats::clear_db).await;
 
     match res {
-        Ok(_) => {
+        Ok(Ok(())) => {
             logger::log_info("[API] 已清除所有 Token 统计数据");
             StatusCode::OK
+        }
+        Ok(Err(e)) => {
+            logger::log_error(&format!("[API] 清除 Token 统计数据失败: {}", e));
+            StatusCode::INTERNAL_SERVER_ERROR
         }
         Err(e) => {
             logger::log_error(&format!("[API] 清除 Token 统计数据失败: {}", e));

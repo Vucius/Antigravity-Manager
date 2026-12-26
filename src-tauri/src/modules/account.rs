@@ -4539,9 +4539,14 @@ pub fn delete_account(account_id: &str) -> Result<(), String> {
     }
 
     // 无论索引中是否存在，均尝试删除物理凭据文件（兜底清理孤儿文件）；删除失败通过 ? 向上抛错
+    // 严格维持两级锁序 ACCOUNT_INDEX_LOCK -> ACCOUNT_FILE_LOCKS[account_id]
     if file_existed {
-        fs::remove_file(&account_path)
-            .map_err(|e| format!("failed_to_delete_account_file: {}", e))?;
+        let file_lock = get_account_lock(account_id);
+        let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if account_path.exists() {
+            fs::remove_file(&account_path)
+                .map_err(|e| format!("failed_to_delete_account_file: {}", e))?;
+        }
     }
 
     if let Some(email) = deleted_email {
@@ -4597,7 +4602,13 @@ pub fn delete_accounts(account_ids: &[String]) -> Result<(), String> {
         let _file_guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
         let account_path = accounts_dir.join(format!("{}.json", account_id));
         if account_path.exists() {
-            let _ = fs::remove_file(&account_path);
+            if let Err(e) = fs::remove_file(&account_path) {
+                tracing::warn!(
+                    "Failed to delete account file {} during batch delete: {}",
+                    account_path.display(),
+                    e
+                );
+            }
         }
         // [FIX #1477] Trigger TokenManager cache cleanup signal
         crate::proxy::server::trigger_account_delete(account_id);
