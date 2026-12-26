@@ -34,11 +34,23 @@ async fn ip_filter_with_security(
     let client_ip = extract_client_ip(&request);
 
     if let Some(ip) = &client_ip {
-        // 读取安全配置
-        let security_config = security.read().await;
+        // 读取安全配置并立即释放读锁，严禁跨越同步 SQLite 查询或下游 next.run(...).await 持锁，
+        // 否则白名单 IP 调用 POST /api/config 或 POST /api/security/config 时请求写锁会导致永久自死锁，
+        // 且长生命周期 SSE/WebSocket 流会持续占住读锁阻塞所有配置热更新。
+        let (whitelist_enabled, whitelist_priority, blacklist_enabled) = {
+            let security_config = security.read().await;
+            (
+                security_config.security_monitor.whitelist.enabled,
+                security_config
+                    .security_monitor
+                    .whitelist
+                    .whitelist_priority,
+                security_config.security_monitor.blacklist.enabled,
+            )
+        };
 
         // 1. 检查白名单 (如果启用白名单模式,只允许白名单 IP)
-        if security_config.security_monitor.whitelist.enabled {
+        if whitelist_enabled {
             match security_db::is_ip_in_whitelist(ip) {
                 Ok(true) => {
                     // 在白名单中,直接放行
@@ -59,11 +71,7 @@ async fn ip_filter_with_security(
             }
         } else {
             // 白名单优先模式: 如果在白名单中,跳过黑名单检查
-            if security_config
-                .security_monitor
-                .whitelist
-                .whitelist_priority
-            {
+            if whitelist_priority {
                 match security_db::is_ip_in_whitelist(ip) {
                     Ok(true) => {
                         tracing::debug!("[IP Filter] IP {} is in whitelist (priority mode), skipping blacklist check", ip);
@@ -80,7 +88,7 @@ async fn ip_filter_with_security(
         }
 
         // 2. 检查黑名单
-        if security_config.security_monitor.blacklist.enabled {
+        if blacklist_enabled {
             match security_db::get_blacklist_entry_for_ip(ip) {
                 Ok(Some(entry)) => {
                     tracing::warn!("[IP Filter] IP {} is in blacklist, blocking", ip);
@@ -510,5 +518,67 @@ mod tests {
 
         let remote = request_from("192.168.1.50".parse().unwrap(), None);
         assert!(!is_unproxied_direct_loopback(&remote));
+    }
+
+    #[test]
+    fn ip_filter_drops_read_guard_before_downstream_write_lock() {
+        use axum::{routing::post, Router};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::RwLock;
+        use tower::ServiceExt;
+
+        let _guard = crate::modules::config::TestDataDirGuard::new("ip_filter_deadlock");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+
+        rt.block_on(async {
+            security_db::init_db().expect("init isolated security_db");
+            let whitelisted_ip = "127.0.0.1";
+            security_db::add_to_whitelist(whitelisted_ip, Some("deadlock regression test"))
+                .expect("insert whitelist entry");
+
+            for (whitelist_enabled, whitelist_priority) in [(true, true), (false, true)] {
+                let mut sec = crate::proxy::ProxySecurityConfig::from_proxy_config(
+                    &crate::proxy::ProxyConfig::default(),
+                );
+                sec.security_monitor.whitelist.enabled = whitelist_enabled;
+                sec.security_monitor.whitelist.whitelist_priority = whitelist_priority;
+                let security = Arc::new(RwLock::new(sec));
+
+                let handler_sec = Arc::clone(&security);
+                let mw_sec = Arc::clone(&security);
+                let app = Router::new()
+                    .route(
+                        "/api/config",
+                        post(move || {
+                            let sec = Arc::clone(&handler_sec);
+                            async move {
+                                // 模拟 admin_save_config / admin_update_security_config 获取写锁
+                                let mut w = sec.write().await;
+                                w.port = 8046;
+                                StatusCode::OK
+                            }
+                        }),
+                    )
+                    .layer(axum::middleware::from_fn(move |req, next| {
+                        let sec = Arc::clone(&mw_sec);
+                        async move { ip_filter_with_security(&sec, req, next).await }
+                    }));
+
+                let mut req = request_from(whitelisted_ip.parse().unwrap(), None);
+                *req.method_mut() = axum::http::Method::POST;
+                *req.uri_mut() = "/api/config".parse().unwrap();
+
+                let resp = tokio::time::timeout(Duration::from_secs(5), app.oneshot(req))
+                    .await
+                    .expect("ip_filter must not deadlock when downstream handler acquires security write lock")
+                    .expect("router oneshot");
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(security.read().await.port, 8046);
+            }
+        });
     }
 }

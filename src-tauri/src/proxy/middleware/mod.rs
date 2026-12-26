@@ -9,7 +9,7 @@ pub mod monitor;
 pub mod service_status;
 
 pub use auth::{admin_auth_middleware, auth_middleware};
-pub use cors::cors_layer;
+pub use cors::{admin_cors_layer, cors_layer};
 pub use ip_filter::ip_filter_middleware;
 pub use monitor::monitor_middleware;
 pub use service_status::service_status_middleware;
