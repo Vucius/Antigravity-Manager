@@ -199,12 +199,20 @@ export default function ApiProxy() {
     const [appConfig, setAppConfig] = useState<AppConfig | null>(null);
     const sharedConfig = useConfigStore(state => state.config);
     const configBase = useRef<AppConfig | null>(null);
+    const mountedRef = useRef(true);
     useEffect(() => {
         if (!sharedConfig) return;
+        // 与 Settings.tsx (#4303) 保持一致：在状态更新器外捕获基线并更新 ref，避免 StrictMode 回放污染；
+        // 若远端配置与本地草稿冲突则回退至最新共享快照，避免页面永久卡死在 CONFIG_CONFLICT。
+        const previous = configBase.current;
+        configBase.current = sharedConfig;
         setAppConfig(current => {
-            const next = rebaseConfigDraft({ base: configBase.current, draft: current ?? sharedConfig, conflict: null }, sharedConfig);
-            configBase.current = next.base;
-            return next.draft;
+            if (!previous || !current) return sharedConfig;
+            const next = rebaseConfigDraft(
+                { base: previous, draft: current, conflict: null },
+                sharedConfig
+            );
+            return next.conflict ? sharedConfig : next.draft;
         });
     }, [sharedConfig]);
     const [activeMenuTab, setActiveMenuTab] = useState<'settings' | 'models' | 'guard' | 'cli' | 'protocols'>('settings');
@@ -323,6 +331,7 @@ export default function ApiProxy() {
 
     // 初始化加载
     useEffect(() => {
+        mountedRef.current = true;
         loadConfig();
         loadStatus();
         loadAccounts();
@@ -349,6 +358,8 @@ export default function ApiProxy() {
         };
         document.addEventListener('visibilitychange', handleVisibilityChange);
         return () => {
+            mountedRef.current = false;
+            stopTestingRef.current = true;
             clearInterval(interval);
             clearInterval(cfInterval);
             document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -487,11 +498,20 @@ export default function ApiProxy() {
         }
     };
 
-    // Cloudflared: 检查状态
+    // Cloudflared: 检查状态（浅比较避免每 5s 无变化轮询触发整页重渲染）
     const loadCfStatus = async () => {
         try {
-            const status = await invoke<typeof cfStatus>('cloudflared_get_status');
-            setCfStatus(status);
+            const next = await invoke<typeof cfStatus>('cloudflared_get_status');
+            if (!mountedRef.current) return;
+            setCfStatus(prev =>
+                prev.installed === next.installed &&
+                prev.running === next.running &&
+                prev.version === next.version &&
+                prev.url === next.url &&
+                prev.error === next.error
+                    ? prev
+                    : next
+            );
         } catch (error) {
             // 忽略错误，可能是manager未初始化
         }
@@ -668,13 +688,20 @@ export default function ApiProxy() {
     const loadStatus = async () => {
         try {
             const s = await invoke<ProxyStatus>('get_proxy_status');
-            // 如果后端返回 starting 或 busy，则在 UI 上表现为加载中
-            if (s.base_url === 'starting' || s.base_url === 'busy') {
-                // 如果当前已经是运行状态，不要被覆盖为 false
-                setStatus(prev => ({ ...s, running: prev.running }));
-            } else {
-                setStatus(s);
-            }
+            if (!mountedRef.current) return;
+            setStatus(prev => {
+                // 如果后端返回 starting 或 busy，保留当前 running 标志避免闪烁
+                const next =
+                    s.base_url === 'starting' || s.base_url === 'busy'
+                        ? { ...s, running: prev.running }
+                        : s;
+                return prev.running === next.running &&
+                    prev.port === next.port &&
+                    prev.base_url === next.base_url &&
+                    prev.active_accounts === next.active_accounts
+                    ? prev
+                    : next;
+            });
         } catch (error) {
             console.error('获取状态失败:', error);
         }
@@ -687,9 +714,13 @@ export default function ApiProxy() {
         setAppConfig(newConfig);
         try {
             await useConfigStore.getState().saveConfig(newConfig, true);
-            setAppConfig(useConfigStore.getState().config);
+            const latest = useConfigStore.getState().config;
+            configBase.current = latest;
+            setAppConfig(latest);
         } catch (error) {
-            setAppConfig(useConfigStore.getState().config ?? prevConfig);
+            const fallback = useConfigStore.getState().config ?? prevConfig;
+            configBase.current = fallback;
+            setAppConfig(fallback);
             console.error('保存配置失败:', error);
             showToast(`${t('common.error')}: ${error}`, 'error');
         }
