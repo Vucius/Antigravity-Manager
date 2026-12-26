@@ -2313,11 +2313,9 @@ fn save_log_mode(mut log: ProxyRequestLog, compress: bool) -> Result<(), String>
         log.response_body.take(),
     ]
     .map(|v| encode_body(v, compress));
+    // 在获取 LOG_WRITE_LOCK 之前读取内存热配置快照，消除临界区内同步读盘及 LOG_WRITE_LOCK -> CONFIG_WRITE_LOCK 嵌套风险
+    let policy = crate::modules::config::get_hot_runtime_config().log_retention;
     let _guard = LOG_WRITE_LOCK.lock().map_err(|e| e.to_string())?;
-    // Read the file for every admitted write, including after a runtime budget change.
-    let policy = crate::modules::config::load_app_config()?
-        .proxy
-        .log_retention;
     let db_path = get_proxy_db_path()?;
     let slot = PROXY_LOG_WRITE_DB.get_or_init(|| Mutex::new(None));
     let mut pooled = slot.lock().map_err(|e| e.to_string())?;

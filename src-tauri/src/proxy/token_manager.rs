@@ -4951,10 +4951,9 @@ impl TokenManager {
         let scheduling = self.sticky_config.read().await.clone();
         use crate::proxy::sticky_config::SchedulingMode;
 
-        // 【新增】检查配额保护是否启用（如果关闭，则忽略 protected_models 检查）
-        let quota_protection_enabled = crate::modules::config::load_app_config()
-            .map(|cfg| cfg.quota_protection.enabled)
-            .unwrap_or(false);
+        // 【新增】检查配额保护是否启用（使用内存热配置快照，避免 Tokio 热路径每次请求同步读盘）
+        let quota_protection_enabled =
+            crate::modules::config::get_hot_runtime_config().quota_protection_enabled;
 
         // ===== [FIX #820] 固定账号模式：优先使用指定账号 =====
         let preferred_id = self.preferred_account_id.read().await.clone();
@@ -6512,10 +6511,9 @@ impl TokenManager {
     /// }
     /// ```
     pub async fn has_available_account(&self, _quota_group: &str, target_model: &str) -> bool {
-        // 检查配额保护是否启用
-        let quota_protection_enabled = crate::modules::config::load_app_config()
-            .map(|cfg| cfg.quota_protection.enabled)
-            .unwrap_or(false);
+        // 检查配额保护是否启用（使用内存热配置快照，避免 Tokio 热路径每次同步读盘）
+        let quota_protection_enabled =
+            crate::modules::config::get_hot_runtime_config().quota_protection_enabled;
 
         let normalized_target =
             crate::proxy::common::model_mapping::normalize_to_standard_id(target_model)
