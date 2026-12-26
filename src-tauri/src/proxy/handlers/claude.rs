@@ -3297,15 +3297,13 @@ pub async fn handle_messages(
             // 精准定向净化 ThinkingStore 中当前 session 的异构污染签名，保留思考文本与健康历史签名
             session_scope.purge_signatures(&mapped_model);
 
-            // 模型名归一：仅剔除 -thinking 后缀与 4.6 代内的快照后缀（4.5 及以下已被门禁下线）
+            // 模型名归一：复用统一规范化器剔除 -thinking 与快照日期后缀，避免在适配器中硬编码具体版本前缀
             if request_for_body.model.contains("claude-") {
-                let mut m = request_for_body.model.replace("-thinking", "");
-                if m.contains("claude-sonnet-4-6-") {
-                    m = "claude-sonnet-4-6".to_string();
-                } else if m.contains("claude-opus-4-6-") {
-                    m = "claude-opus-4-6".to_string();
-                }
-                request_for_body.model = m;
+                let without_thinking = request_for_body.model.replace("-thinking", "");
+                request_for_body.model =
+                    crate::proxy::common::model_mapping::canonicalize_claude_client_model_id(
+                        &without_thinking,
+                    );
             }
 
             // [FIX] 强制重试：因为已经清理了 thinking block，所以这是一个新的、可以重试的请求

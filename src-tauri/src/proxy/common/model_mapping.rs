@@ -807,14 +807,16 @@ pub fn resolve_custom_model_route(
     }
 
     let original_lower = original_model.to_lowercase();
-    for (k, target) in custom_mapping.iter() {
-        if k.to_lowercase() == original_lower {
-            crate::modules::logger::log_info(&format!(
-                "[Router] 自定义映射(大小写不敏感): {} -> {}",
-                original_model, target
-            ));
-            return Some(target.clone());
-        }
+    let ci_match = custom_mapping
+        .iter()
+        .filter(|(k, _)| k.to_lowercase() == original_lower)
+        .min_by(|(a, _), (b, _)| a.cmp(b));
+    if let Some((_, target)) = ci_match {
+        crate::modules::logger::log_info(&format!(
+            "[Router] 自定义映射(大小写不敏感): {} -> {}",
+            original_model, target
+        ));
+        return Some(target.clone());
     }
 
     let canonical = canonicalize_claude_client_model_id(original_model);
@@ -825,18 +827,23 @@ pub fn resolve_custom_model_route(
         ));
         return Some(target.clone());
     }
-    for (k, target) in custom_mapping.iter() {
-        let k_canonical = canonicalize_claude_client_model_id(k);
-        if k_canonical == canonical || k.to_lowercase() == canonical {
-            crate::modules::logger::log_info(&format!(
-                "[Router] 自定义映射(规范化对齐): {} -> {}",
-                original_model, target
-            ));
-            return Some(target.clone());
-        }
+    let canonical_match = custom_mapping
+        .iter()
+        .filter(|(k, _)| {
+            let k_canonical = canonicalize_claude_client_model_id(k);
+            k_canonical == canonical || k.to_lowercase() == canonical
+        })
+        .min_by(|(a, _), (b, _)| a.cmp(b));
+    if let Some((_, target)) = canonical_match {
+        crate::modules::logger::log_info(&format!(
+            "[Router] 自定义映射(规范化对齐): {} -> {}",
+            original_model, target
+        ));
+        return Some(target.clone());
     }
 
-    // 2. Wildcard match - most specific (highest non-wildcard chars) wins
+    // 2. Wildcard match - most specific (highest non-wildcard chars) wins;
+    // tie-break lexicographically by pattern for deterministic routing across runs.
     let mut best_match: Option<(&str, &str, usize)> = None;
 
     for (pattern, target) in custom_mapping.iter() {
@@ -845,7 +852,14 @@ pub fn resolve_custom_model_route(
                 || wildcard_match(&pattern.to_lowercase(), &original_lower))
         {
             let specificity = pattern.chars().count() - pattern.matches('*').count();
-            if best_match.is_none() || specificity > best_match.unwrap().2 {
+            let is_better = match best_match {
+                None => true,
+                Some((best_pat, _, best_spec)) => {
+                    specificity > best_spec
+                        || (specificity == best_spec && pattern.as_str() < best_pat)
+                }
+            };
+            if is_better {
                 best_match = Some((pattern.as_str(), target.as_str(), specificity));
             }
         }
@@ -2539,5 +2553,25 @@ mod tests {
             finalize_gated_model_route("gemini-4-hydrogen-high", true, Some("low")),
             "gemini-4-hydrogen-low"
         );
+    }
+
+    #[test]
+    fn custom_wildcard_equal_specificity_tie_breaks_deterministically() {
+        let mut custom = HashMap::new();
+        // Both patterns have specificity = 7 (non-wildcard chars) and match "gemini-pro-preview"
+        custom.insert("gemini-*preview".to_string(), "target-b".to_string());
+        custom.insert("gemini-pro*".to_string(), "target-a".to_string());
+
+        // "gemini-*preview" (14 non-wildcard) vs "gemini-pro*" (10): construct exact tie (specificity = 8)
+        custom.clear();
+        custom.insert("gemini-p*".to_string(), "target-p".to_string());
+        custom.insert("gemini-*o".to_string(), "target-o".to_string());
+        for _ in 0..10 {
+            // Lexicographically "gemini-*o" < "gemini-p*" ('*' = 42 < 'p' = 112)
+            assert_eq!(
+                resolve_custom_model_route("gemini-pro", &custom).as_deref(),
+                Some("target-o")
+            );
+        }
     }
 }

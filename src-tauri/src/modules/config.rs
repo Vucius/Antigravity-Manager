@@ -568,7 +568,7 @@ where
 
 /// Persist a generic full-`AppConfig` payload (from `save_config` / `POST /api/config`)
 /// while preserving fields owned exclusively by dedicated endpoints or backend config
-/// (`preferred_account_id`, `security_monitor`, `image_scheduler`, `proxy_pool.account_bindings`)
+/// (`preferred_account_id`, `security_monitor`, `image_scheduler`, `text_scheduler`, `proxy_pool.account_bindings`)
 /// from the latest on-disk `gui_config.json` so stale frontend snapshots cannot revert them.
 pub fn save_generic_app_config(mut incoming: AppConfig) -> Result<AppConfig, String> {
     let _guard = CONFIG_WRITE_LOCK
@@ -585,6 +585,7 @@ pub fn save_generic_app_config(mut incoming: AppConfig) -> Result<AppConfig, Str
         incoming.proxy.preferred_account_id = disk.proxy.preferred_account_id;
         incoming.proxy.security_monitor = disk.proxy.security_monitor;
         incoming.proxy.image_scheduler = disk.proxy.image_scheduler;
+        incoming.proxy.text_scheduler = disk.proxy.text_scheduler;
         incoming.proxy.proxy_pool.account_bindings = disk.proxy.proxy_pool.account_bindings;
     }
 
@@ -839,5 +840,28 @@ mod tests {
         assert!(snap2.quota_protection_enabled);
         assert_eq!(snap2.cache_settling_delay_ms, 750);
         assert_eq!(snap2.log_retention.max_disk_mb, 3);
+    }
+
+    #[test]
+    fn save_generic_app_config_preserves_text_scheduler_from_disk() {
+        let _guard = TestDataDirGuard::new("preserve_text_scheduler");
+        let mut disk_cfg = AppConfig::new();
+        disk_cfg.proxy.text_scheduler.per_account_concurrency = 3;
+        disk_cfg.proxy.text_scheduler.per_account_rpm = 45;
+        disk_cfg.proxy.text_scheduler.per_account_model_rpm = 20;
+        disk_cfg.proxy.text_scheduler.saturation_wait_seconds = 15;
+        save_app_config(&disk_cfg).expect("seed disk config");
+
+        let mut incoming = load_app_config().expect("load seeded config");
+        // 模拟前端未管理 text_scheduler，提交全零默认值
+        incoming.proxy.text_scheduler = Default::default();
+        incoming.theme = "dark".to_string();
+
+        let saved = save_generic_app_config(incoming).expect("generic save");
+        assert_eq!(saved.theme, "dark");
+        assert_eq!(saved.proxy.text_scheduler.per_account_concurrency, 3);
+        assert_eq!(saved.proxy.text_scheduler.per_account_rpm, 45);
+        assert_eq!(saved.proxy.text_scheduler.per_account_model_rpm, 20);
+        assert_eq!(saved.proxy.text_scheduler.saturation_wait_seconds, 15);
     }
 }

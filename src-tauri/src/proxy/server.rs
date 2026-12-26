@@ -488,9 +488,15 @@ pub struct AxumServer {
     pub proxy_pool_state: Arc<tokio::sync::RwLock<crate::proxy::config::ProxyPoolConfig>>, // [NEW] 代理池配置状态
     pub proxy_pool_manager: Arc<crate::proxy::proxy_pool::ProxyPoolManager>, // [NEW] 暴露代理池管理器供命令调用
     pub only_raw_quota_models: Arc<tokio::sync::RwLock<bool>>,
+    pub text_scheduler: Arc<crate::proxy::text_scheduler::TextScheduler>,
 }
 
 impl AxumServer {
+    pub fn update_text_scheduler(&self, config: crate::proxy::config::TextSchedulerConfig) {
+        self.text_scheduler.update_config(config);
+        tracing::debug!("text_scheduler 已热更新: {:?}", config);
+    }
+
     pub async fn update_only_raw_quota_models(&self, only_raw: bool) {
         let mut r = self.only_raw_quota_models.write().await;
         *r = only_raw;
@@ -671,7 +677,7 @@ impl AxumServer {
             proxy_pool_manager: proxy_pool_manager.clone(),
             only_raw_quota_models: only_raw_quota_models_state.clone(),
             image_scheduler,
-            text_scheduler,
+            text_scheduler: text_scheduler.clone(),
         };
 
         // 构建路由 - 使用新架构的 handlers！
@@ -901,6 +907,7 @@ impl AxumServer {
             proxy_pool_state,
             proxy_pool_manager,
             only_raw_quota_models: only_raw_quota_models_state,
+            text_scheduler,
         };
 
         let server_cancel_token = cancel_token.clone();
