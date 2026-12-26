@@ -19,6 +19,8 @@ interface AddAccountDialogProps {
     showText?: boolean;
     triggerClassName?: string;
     labelClassName?: string;
+    open?: boolean;
+    onOpenChange?: (open: boolean) => void;
 }
 
 type Status = 'idle' | 'loading' | 'success' | 'error';
@@ -45,10 +47,17 @@ function isTrustedOAuthMessageOrigin(origin: string, currentLocation: Location):
     }
 }
 
-function AddAccountDialog({ onAdd, showText = true, triggerClassName, labelClassName }: AddAccountDialogProps) {
+function AddAccountDialog({ onAdd, showText = true, triggerClassName, labelClassName, open: controlledOpen, onOpenChange }: AddAccountDialogProps) {
     const { t } = useTranslation();
     const fetchAccounts = useAccountStore(state => state.fetchAccounts);
-    const [isOpen, setIsOpen] = useState(false);
+    const [internalOpen, setInternalOpen] = useState(false);
+    const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen;
+    const setIsOpen = (next: boolean) => {
+        if (controlledOpen === undefined) {
+            setInternalOpen(next);
+        }
+        onOpenChange?.(next);
+    };
     const [activeTab, setActiveTab] = useState<'oauth' | 'token' | 'import'>(isTauri() ? 'oauth' : 'token');
     const [accountType, setAccountType] = useState<'personal' | 'unified' | 'enterprise'>('unified');
     const clientKey = { personal: 'antigravity_enterprise', unified: 'antigravity_unified', enterprise: 'antigravity_gcp' }[accountType];
@@ -711,7 +720,8 @@ function AddAccountDialog({ onAdd, showText = true, triggerClassName, labelClass
                     selectChannel('unified');
                     setIsOpen(true);
                 }}
-                title={!showText ? t('accounts.add_account') : undefined}
+                aria-label={t('accounts.add_account')}
+                title={t('accounts.add_account')}
             >
                 <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
                 {showText && <span className={labelClassName ?? "hidden lg:inline"}>{t('accounts.add_account')}</span>}

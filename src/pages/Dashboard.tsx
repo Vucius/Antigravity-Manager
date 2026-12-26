@@ -7,13 +7,14 @@ import {
     Calendar,
     CheckCircle2,
     Clock,
+    Plus,
     RefreshCw,
     ShieldAlert,
     Sparkles,
     Users,
     Zap,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
@@ -34,7 +35,7 @@ import {
     resolveInitialClientTarget,
 } from '../utils/dashboardGreeting';
 
-const stripLeadingStatusGlyph = (text: string) => text.replace(/^[✓✔⚠]\s*/u, '');
+const stripLeadingStatusGlyph = (text: string) => text.replace(/^\s*[✓✔⚠]\uFE0F?\s*/u, '');
 
 function Dashboard() {
     const { t } = useTranslation();
@@ -94,8 +95,36 @@ function Dashboard() {
         }
     };
 
+    const [addDialogOpen, setAddDialogOpen] = useState(false);
+    const [initialFetchStatus, setInitialFetchStatus] = useState<'loading' | 'ready' | 'error'>(
+        () => (accounts.length > 0 ? 'ready' : 'loading')
+    );
+    const [initialFetchError, setInitialFetchError] = useState<string | null>(null);
+    const mountedRef = useRef(true);
+
+    const runInitialAccountsLoad = useCallback(async () => {
+        if (useAccountStore.getState().accounts.length === 0) {
+            setInitialFetchStatus('loading');
+        }
+        setInitialFetchError(null);
+        await fetchAccounts();
+        if (!mountedRef.current) return;
+        const latest = useAccountStore.getState();
+        if (latest.accounts.length > 0) {
+            setInitialFetchStatus('ready');
+            setInitialFetchError(null);
+        } else if (latest.error) {
+            setInitialFetchStatus('error');
+            setInitialFetchError(latest.error);
+        } else {
+            setInitialFetchStatus('ready');
+            setInitialFetchError(null);
+        }
+    }, [fetchAccounts]);
+
     useEffect(() => {
-        fetchAccounts();
+        mountedRef.current = true;
+        void runInitialAccountsLoad();
         fetchCurrentAccount();
         fetchActiveClients();
 
@@ -119,11 +148,12 @@ function Dashboard() {
         document.addEventListener('visibilitychange', handleVisibilityChange);
 
         return () => {
+            mountedRef.current = false;
             clearInterval(intervalId);
             window.removeEventListener('focus', handleFocus);
             document.removeEventListener('visibilitychange', handleVisibilityChange);
         };
-    }, []);
+    }, [runInitialAccountsLoad, fetchCurrentAccount, fetchActiveClients]);
 
     const [onlyProxyPool, setOnlyProxyPool] = useState<boolean>(() => {
         const saved = localStorage.getItem('dashboard_filter_proxy_pool');
@@ -409,8 +439,9 @@ function Dashboard() {
         }
     };
 
-    const isInitialLoading = loading && accounts.length === 0;
-    const isEmptyPool = !loading && accounts.length === 0;
+    const isInitialLoading = initialFetchStatus === 'loading' && accounts.length === 0;
+    const isInitialError = initialFetchStatus === 'error' && accounts.length === 0;
+    const isEmptyPool = initialFetchStatus === 'ready' && accounts.length === 0;
     const assetRate = Math.round((stats.available / (stats.total || 1)) * 100);
 
     return (
@@ -447,14 +478,16 @@ function Dashboard() {
                         </button>
                         <AddAccountDialog
                             onAdd={handleAddAccount}
+                            open={addDialogOpen}
+                            onOpenChange={setAddDialogOpen}
                             triggerClassName="h-9 px-3 sm:px-3.5 bg-white dark:bg-[#15161b] text-gray-800 dark:text-zinc-200 text-xs font-semibold rounded-xl hover:bg-gray-50 dark:hover:bg-white/[0.06] active:scale-[0.98] transition-all flex items-center gap-1.5 shadow-sm border border-gray-200/80 dark:border-white/[0.12] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#0b0c0e]"
                             labelClassName="hidden sm:inline"
                         />
                     </div>
                 </div>
 
-                {/* 顶栏控制条：仅在存在账号或加载态展示统计视图筛选与运行时防护开关 */}
-                {!isEmptyPool && (
+                {/* 顶栏控制条：仅在存在账号或首屏加载态展示统计视图筛选与运行时防护开关 */}
+                {!isEmptyPool && !isInitialError && (
                 <div className="flex flex-wrap items-center justify-between gap-2.5 select-none">
                     {/* 左侧：配额视窗 + 账号池范围 */}
                     <div className="flex flex-wrap items-center gap-2">
@@ -623,6 +656,30 @@ function Dashboard() {
                             ))}
                         </div>
                     </div>
+                ) : isInitialError ? (
+                    <div className="bg-white dark:bg-[#15161b] rounded-2xl p-8 sm:p-10 shadow-sm dark:shadow-xl dark:shadow-black/30 border border-rose-200/70 dark:border-rose-500/25 flex flex-col items-center justify-center text-center">
+                        <div className="w-12 h-12 rounded-2xl bg-rose-50 dark:bg-rose-500/15 border border-rose-100 dark:border-rose-500/25 flex items-center justify-center text-rose-600 dark:text-rose-400 mb-4">
+                            <AlertTriangle className="w-6 h-6" aria-hidden="true" />
+                        </div>
+                        <h2 className="text-base font-semibold text-gray-900 dark:text-zinc-100">
+                            {t('dashboard.load_accounts_failed', '账号列表加载失败')}
+                        </h2>
+                        {initialFetchError && (
+                            <p className="text-xs text-gray-600 dark:text-zinc-400 mt-1.5 max-w-md break-words">
+                                {initialFetchError}
+                            </p>
+                        )}
+                        <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                            <button
+                                type="button"
+                                onClick={() => void runInitialAccountsLoad()}
+                                className="h-9 px-4 bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white text-xs font-semibold rounded-xl transition-all flex items-center gap-1.5 shadow-sm cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#15161b]"
+                            >
+                                <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>{t('common.retry', '重试')}</span>
+                            </button>
+                        </div>
+                    </div>
                 ) : isEmptyPool ? (
                     <div className="bg-white dark:bg-[#15161b] rounded-2xl p-8 sm:p-10 shadow-sm dark:shadow-xl dark:shadow-black/30 border border-gray-100 dark:border-white/[0.10] flex flex-col items-center justify-center text-center">
                         <div className="w-12 h-12 rounded-2xl bg-blue-50 dark:bg-blue-500/15 border border-blue-100 dark:border-blue-500/25 flex items-center justify-center text-blue-600 dark:text-blue-400 mb-4">
@@ -632,14 +689,17 @@ function Dashboard() {
                             {t('dashboard.no_accounts', '账号池暂无账号')}
                         </h2>
                         <p className="text-sm text-gray-600 dark:text-zinc-400 mt-1.5 max-w-md">
-                            {t('dashboard.no_quota_data', '添加账号后即可在此查看配额水位、健康状态与客户端最佳切换推荐。')}
+                            {t('dashboard.empty_pool_desc', '添加账号后即可在此查看配额水位、健康状态与客户端最佳切换推荐。')}
                         </p>
                         <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
-                            <AddAccountDialog
-                                onAdd={handleAddAccount}
-                                triggerClassName="h-9 px-4 bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white text-xs font-semibold rounded-xl transition-all flex items-center gap-1.5 shadow-sm cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#15161b]"
-                                labelClassName="inline"
-                            />
+                            <button
+                                type="button"
+                                onClick={() => setAddDialogOpen(true)}
+                                className="h-9 px-4 bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white text-xs font-semibold rounded-xl transition-all flex items-center gap-1.5 shadow-sm cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 dark:focus-visible:ring-offset-[#15161b]"
+                            >
+                                <Plus className="w-4 h-4 shrink-0" aria-hidden="true" />
+                                <span>{t('accounts.add_account', '添加账号')}</span>
+                            </button>
                             <button
                                 type="button"
                                 onClick={() => navigate('/accounts')}

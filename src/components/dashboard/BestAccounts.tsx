@@ -343,10 +343,10 @@ function BestAccounts({
                             <TrendingUp className="w-5 h-5" aria-hidden="true" />
                         </div>
                         <div className="text-sm font-semibold text-gray-800 dark:text-zinc-200">
-                            {t('accounts.no_data', '暂无可推荐账号')}
+                            {t('dashboard.no_recommended_accounts', '暂无可推荐账号')}
                         </div>
                         <div className="text-xs text-gray-500 dark:text-zinc-400 mt-1 max-w-[260px]">
-                            {t('dashboard.no_quota_data', '当前目标客户端外暂无剩余配额可用的候选账号')}
+                            {t('dashboard.no_recommended_accounts_desc', '当前目标客户端外暂无剩余配额可用的候选账号')}
                         </div>
                     </div>
                 )}
