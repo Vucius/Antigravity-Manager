@@ -19,6 +19,9 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { useShallow } from 'zustand/react/shallow';
 import AddAccountDialog from '../components/accounts/AddAccountDialog';
+import { ActivePill } from '../components/common/ActivePill';
+import { RollingNumber } from '../components/common/RollingNumber';
+import { SpringSwitchTrack } from '../components/common/SpringSwitchTrack';
 import { showToast } from '../components/common/ToastContainer';
 import BestAccounts from '../components/dashboard/BestAccounts';
 import { extractGroupQuotaPercentage, findImageQuotaModel, findQuotaModel } from '../config/modelConfig';
@@ -504,43 +507,61 @@ function Dashboard() {
                                 type="button"
                                 aria-pressed={quotaView === 'weighted'}
                                 onClick={() => setQuotaView('weighted')}
-                                className={`h-7 px-2.5 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                                className={`relative h-7 px-2.5 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                                     quotaView === 'weighted'
-                                        ? 'bg-white dark:bg-zinc-800 text-gray-900 dark:text-zinc-100 shadow-sm font-semibold ring-1 ring-black/[0.04] dark:ring-white/[0.10]'
+                                        ? 'text-gray-900 dark:text-zinc-100 font-semibold'
                                         : 'text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-200'
                                 }`}
                                 title={t('dashboard.view_mode_weighted_title', '综合加权可用 (5H滚动与周配额木桶短板)')}
                             >
-                                <Sparkles className={`w-3.5 h-3.5 shrink-0 ${quotaView === 'weighted' ? 'text-indigo-600 dark:text-indigo-400' : 'text-gray-400 dark:text-zinc-500'}`} aria-hidden="true" />
-                                <span>{t('dashboard.view_mode_weighted', '综合加权')}</span>
+                                {quotaView === 'weighted' && (
+                                    <ActivePill
+                                        layoutId="dashboard-quota-view-pill"
+                                        className="rounded-lg bg-white dark:bg-zinc-800 shadow-sm ring-1 ring-black/[0.04] dark:ring-white/[0.10]"
+                                    />
+                                )}
+                                <Sparkles className={`relative z-10 w-3.5 h-3.5 shrink-0 ${quotaView === 'weighted' ? 'text-indigo-600 dark:text-indigo-400' : 'text-gray-400 dark:text-zinc-500'}`} aria-hidden="true" />
+                                <span className="relative z-10">{t('dashboard.view_mode_weighted', '综合加权')}</span>
                             </button>
                             <button
                                 type="button"
                                 aria-pressed={quotaView === '5h'}
                                 onClick={() => setQuotaView('5h')}
-                                className={`h-7 px-2.5 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                                className={`relative h-7 px-2.5 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                                     quotaView === '5h'
-                                        ? 'bg-white dark:bg-zinc-800 text-gray-900 dark:text-zinc-100 shadow-sm font-semibold ring-1 ring-black/[0.04] dark:ring-white/[0.10]'
+                                        ? 'text-gray-900 dark:text-zinc-100 font-semibold'
                                         : 'text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-200'
                                 }`}
                                 title={t('dashboard.view_mode_title_5h', '5H 滚动：近 5 小时冲刺可用度 (受周配额硬顶约束)')}
                             >
-                                <Clock className={`w-3.5 h-3.5 shrink-0 ${quotaView === '5h' ? 'text-emerald-600 dark:text-emerald-400' : 'text-gray-400 dark:text-zinc-500'}`} aria-hidden="true" />
-                                <span>{t('dashboard.view_mode_5h', '5H 滚动')}</span>
+                                {quotaView === '5h' && (
+                                    <ActivePill
+                                        layoutId="dashboard-quota-view-pill"
+                                        className="rounded-lg bg-white dark:bg-zinc-800 shadow-sm ring-1 ring-black/[0.04] dark:ring-white/[0.10]"
+                                    />
+                                )}
+                                <Clock className={`relative z-10 w-3.5 h-3.5 shrink-0 ${quotaView === '5h' ? 'text-emerald-600 dark:text-emerald-400' : 'text-gray-400 dark:text-zinc-500'}`} aria-hidden="true" />
+                                <span className="relative z-10">{t('dashboard.view_mode_5h', '5H 滚动')}</span>
                             </button>
                             <button
                                 type="button"
                                 aria-pressed={quotaView === 'weekly'}
                                 onClick={() => setQuotaView('weekly')}
-                                className={`h-7 px-2.5 rounded-lg font-medium transition-all cursor-pointer flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                                className={`relative h-7 px-2.5 rounded-lg font-medium transition-colors cursor-pointer flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                                     quotaView === 'weekly'
-                                        ? 'bg-white dark:bg-zinc-800 text-gray-900 dark:text-zinc-100 shadow-sm font-semibold ring-1 ring-black/[0.04] dark:ring-white/[0.10]'
+                                        ? 'text-gray-900 dark:text-zinc-100 font-semibold'
                                         : 'text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-200'
                                 }`}
                                 title={t('dashboard.view_mode_title_weekly', '7天周配额：本周宏观总预算 (受 5H 瞬时冷却阀门约束)')}
                             >
-                                <Calendar className={`w-3.5 h-3.5 shrink-0 ${quotaView === 'weekly' ? 'text-teal-600 dark:text-teal-400' : 'text-gray-400 dark:text-zinc-500'}`} aria-hidden="true" />
-                                <span>{t('dashboard.view_mode_weekly', '7天周配额')}</span>
+                                {quotaView === 'weekly' && (
+                                    <ActivePill
+                                        layoutId="dashboard-quota-view-pill"
+                                        className="rounded-lg bg-white dark:bg-zinc-800 shadow-sm ring-1 ring-black/[0.04] dark:ring-white/[0.10]"
+                                    />
+                                )}
+                                <Calendar className={`relative z-10 w-3.5 h-3.5 shrink-0 ${quotaView === 'weekly' ? 'text-teal-600 dark:text-teal-400' : 'text-gray-400 dark:text-zinc-500'}`} aria-hidden="true" />
+                                <span className="relative z-10">{t('dashboard.view_mode_weekly', '7天周配额')}</span>
                             </button>
                         </div>
 
@@ -554,27 +575,43 @@ function Dashboard() {
                                 type="button"
                                 aria-pressed={onlyProxyPool}
                                 onClick={() => setOnlyProxyPool(true)}
-                                className={`h-7 px-2.5 rounded-lg font-medium transition-all cursor-pointer tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                                className={`relative h-7 px-2.5 rounded-lg font-medium transition-colors cursor-pointer tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                                     onlyProxyPool
-                                        ? 'bg-white dark:bg-zinc-800 text-gray-900 dark:text-zinc-100 shadow-sm font-semibold ring-1 ring-black/[0.04] dark:ring-white/[0.10]'
+                                        ? 'text-gray-900 dark:text-zinc-100 font-semibold'
                                         : 'text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-200'
                                 }`}
                                 title={t('dashboard.btn_title_proxy_online', '当前：仅统计参与反代分发的在线账号配额')}
                             >
-                                {t('dashboard.btn_proxy_online', { count: stats.proxyOnline, defaultValue: `反代账号 (${stats.proxyOnline})` })}
+                                {onlyProxyPool && (
+                                    <ActivePill
+                                        layoutId="dashboard-pool-scope-pill"
+                                        className="rounded-lg bg-white dark:bg-zinc-800 shadow-sm ring-1 ring-black/[0.04] dark:ring-white/[0.10]"
+                                    />
+                                )}
+                                <span className="relative z-10">
+                                    {t('dashboard.btn_proxy_online', { count: stats.proxyOnline, defaultValue: `反代账号 (${stats.proxyOnline})` })}
+                                </span>
                             </button>
                             <button
                                 type="button"
                                 aria-pressed={!onlyProxyPool}
                                 onClick={() => setOnlyProxyPool(false)}
-                                className={`h-7 px-2.5 rounded-lg font-medium transition-all cursor-pointer tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                                className={`relative h-7 px-2.5 rounded-lg font-medium transition-colors cursor-pointer tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
                                     !onlyProxyPool
-                                        ? 'bg-white dark:bg-zinc-800 text-gray-900 dark:text-zinc-100 shadow-sm font-semibold ring-1 ring-black/[0.04] dark:ring-white/[0.10]'
+                                        ? 'text-gray-900 dark:text-zinc-100 font-semibold'
                                         : 'text-gray-600 dark:text-zinc-400 hover:text-gray-900 dark:hover:text-zinc-200'
                                 }`}
                                 title={t('dashboard.btn_title_all_available', '当前：统计所有正常未停用的可用账号配额')}
                             >
-                                {t('dashboard.btn_all_available', { count: stats.available, defaultValue: `可用账号 (${stats.available})` })}
+                                {!onlyProxyPool && (
+                                    <ActivePill
+                                        layoutId="dashboard-pool-scope-pill"
+                                        className="rounded-lg bg-white dark:bg-zinc-800 shadow-sm ring-1 ring-black/[0.04] dark:ring-white/[0.10]"
+                                    />
+                                )}
+                                <span className="relative z-10">
+                                    {t('dashboard.btn_all_available', { count: stats.available, defaultValue: `可用账号 (${stats.available})` })}
+                                </span>
                             </button>
                         </div>
                     </div>
@@ -603,6 +640,7 @@ function Dashboard() {
                             aria-hidden="true"
                         />
                         <span>{t('dashboard.qos_auto_jail', '自动小黑屋')}</span>
+                        <SpringSwitchTrack checked={qosAutoJail} disabled={!config} size="xs" />
                         <span className={`text-[11px] leading-none px-1.5 py-0.5 rounded-md font-mono font-bold ${
                             qosAutoJail
                                 ? 'bg-amber-500/20 text-amber-900 dark:text-amber-200'
@@ -737,9 +775,10 @@ function Dashboard() {
                                     {/* 核心大数字 */}
                                     <div>
                                         <div className="flex items-baseline gap-1.5">
-                                            <span className="text-3xl font-bold font-mono tabular-nums tracking-tight leading-none text-gray-900 dark:text-white">
-                                                {stats.available}
-                                            </span>
+                                            <RollingNumber
+                                                value={stats.available}
+                                                className="text-3xl font-bold font-mono tracking-tight leading-none text-gray-900 dark:text-white"
+                                            />
                                             <span className="text-sm font-medium text-gray-500 dark:text-zinc-400 tabular-nums">
                                                 / {stats.total} {t('dashboard.available_accounts_unit', '可用')}
                                             </span>
@@ -769,9 +808,11 @@ function Dashboard() {
                                                 <span className="text-gray-600 dark:text-zinc-400 font-medium">
                                                     {t('dashboard.asset_rate', '资产率')}
                                                 </span>
-                                                <span className="font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
-                                                    {assetRate}%
-                                                </span>
+                                                <RollingNumber
+                                                    value={assetRate}
+                                                    suffix="%"
+                                                    className="font-mono font-bold text-emerald-700 dark:text-emerald-300"
+                                                />
                                             </div>
                                             <div className="w-full bg-gray-200/80 dark:bg-white/10 h-1.5 rounded-full overflow-hidden">
                                                 <div
@@ -828,8 +869,8 @@ function Dashboard() {
 
                                     {/* 核心大字 (随 quotaView 联动) */}
                                     <div>
-                                        <div className="text-3xl font-bold font-mono tabular-nums tracking-tight leading-none text-gray-900 dark:text-white">
-                                            {geminiQuotaValue}%
+                                        <div className="text-3xl font-bold font-mono tracking-tight leading-none text-gray-900 dark:text-white">
+                                            <RollingNumber value={geminiQuotaValue} suffix="%" />
                                         </div>
                                         <div className="text-xs text-gray-600 dark:text-zinc-400 mt-1.5 truncate">
                                             {geminiQuotaLabel}
@@ -854,9 +895,11 @@ function Dashboard() {
                                                     <span className={`text-[11px] font-medium truncate min-w-0 ${quotaView === '5h' ? 'text-emerald-800 dark:text-emerald-300 font-semibold' : 'text-gray-600 dark:text-zinc-400'}`}>
                                                         {t('dashboard.view_mode_5h', '5H 滚动')}
                                                     </span>
-                                                    <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === '5h' ? 'text-emerald-800 dark:text-emerald-200' : 'text-gray-800 dark:text-zinc-200'}`}>
-                                                        {stats.gemini.avg5h}%
-                                                    </span>
+                                                    <RollingNumber
+                                                        value={stats.gemini.avg5h}
+                                                        suffix="%"
+                                                        className={`font-mono text-xs font-bold shrink-0 ${quotaView === '5h' ? 'text-emerald-800 dark:text-emerald-200' : 'text-gray-800 dark:text-zinc-200'}`}
+                                                    />
                                                 </div>
                                                 <div className="h-1.5 w-full bg-gray-200/80 dark:bg-white/10 rounded-full overflow-hidden">
                                                     <div
@@ -881,9 +924,11 @@ function Dashboard() {
                                                     <span className={`text-[11px] font-medium truncate min-w-0 ${quotaView === 'weekly' ? 'text-teal-800 dark:text-teal-300 font-semibold' : 'text-gray-600 dark:text-zinc-400'}`}>
                                                         {t('dashboard.view_mode_weekly', '7天周配额')}
                                                     </span>
-                                                    <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === 'weekly' ? 'text-teal-800 dark:text-teal-200' : 'text-gray-800 dark:text-zinc-200'}`}>
-                                                        {stats.gemini.avgWeekly}%
-                                                    </span>
+                                                    <RollingNumber
+                                                        value={stats.gemini.avgWeekly}
+                                                        suffix="%"
+                                                        className={`font-mono text-xs font-bold shrink-0 ${quotaView === 'weekly' ? 'text-teal-800 dark:text-teal-200' : 'text-gray-800 dark:text-zinc-200'}`}
+                                                    />
                                                 </div>
                                                 <div className="h-1.5 w-full bg-gray-200/80 dark:bg-white/10 rounded-full overflow-hidden">
                                                     <div
@@ -932,8 +977,12 @@ function Dashboard() {
 
                                     {/* 核心大字 (随 quotaView 联动) */}
                                     <div>
-                                        <div className="text-3xl font-bold font-mono tabular-nums tracking-tight leading-none text-gray-900 dark:text-white">
-                                            {claudeQuotaValue !== null ? `${claudeQuotaValue}%` : '-'}
+                                        <div className="text-3xl font-bold font-mono tracking-tight leading-none text-gray-900 dark:text-white">
+                                            {claudeQuotaValue !== null ? (
+                                                <RollingNumber value={claudeQuotaValue} suffix="%" />
+                                            ) : (
+                                                '-'
+                                            )}
                                         </div>
                                         <div className="text-xs text-gray-600 dark:text-zinc-400 mt-1.5 truncate">
                                             {claudeQuotaLabel}
@@ -958,9 +1007,17 @@ function Dashboard() {
                                                     <span className={`text-[11px] font-medium truncate min-w-0 ${quotaView === '5h' ? 'text-cyan-800 dark:text-cyan-300 font-semibold' : 'text-gray-600 dark:text-zinc-400'}`}>
                                                         {t('dashboard.view_mode_5h', '5H 滚动')}
                                                     </span>
-                                                    <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === '5h' ? 'text-cyan-800 dark:text-cyan-200' : 'text-gray-800 dark:text-zinc-200'}`}>
-                                                        {hasClaudePool ? `${stats.claude.avg5h}%` : '-'}
-                                                    </span>
+                                                    {hasClaudePool ? (
+                                                        <RollingNumber
+                                                            value={stats.claude.avg5h}
+                                                            suffix="%"
+                                                            className={`font-mono text-xs font-bold shrink-0 ${quotaView === '5h' ? 'text-cyan-800 dark:text-cyan-200' : 'text-gray-800 dark:text-zinc-200'}`}
+                                                        />
+                                                    ) : (
+                                                        <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === '5h' ? 'text-cyan-800 dark:text-cyan-200' : 'text-gray-800 dark:text-zinc-200'}`}>
+                                                            -
+                                                        </span>
+                                                    )}
                                                 </div>
                                                 <div className="h-1.5 w-full bg-gray-200/80 dark:bg-white/10 rounded-full overflow-hidden">
                                                     <div
@@ -985,9 +1042,17 @@ function Dashboard() {
                                                     <span className={`text-[11px] font-medium truncate min-w-0 ${quotaView === 'weekly' ? 'text-indigo-800 dark:text-indigo-300 font-semibold' : 'text-gray-600 dark:text-zinc-400'}`}>
                                                         {t('dashboard.view_mode_weekly', '7天周配额')}
                                                     </span>
-                                                    <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === 'weekly' ? 'text-indigo-800 dark:text-indigo-200' : 'text-gray-800 dark:text-zinc-200'}`}>
-                                                        {hasClaudePool ? `${stats.claude.avgWeekly}%` : '-'}
-                                                    </span>
+                                                    {hasClaudePool ? (
+                                                        <RollingNumber
+                                                            value={stats.claude.avgWeekly}
+                                                            suffix="%"
+                                                            className={`font-mono text-xs font-bold shrink-0 ${quotaView === 'weekly' ? 'text-indigo-800 dark:text-indigo-200' : 'text-gray-800 dark:text-zinc-200'}`}
+                                                        />
+                                                    ) : (
+                                                        <span className={`font-mono tabular-nums text-xs font-bold shrink-0 ${quotaView === 'weekly' ? 'text-indigo-800 dark:text-indigo-200' : 'text-gray-800 dark:text-zinc-200'}`}>
+                                                            -
+                                                        </span>
+                                                    )}
                                                 </div>
                                                 <div className="h-1.5 w-full bg-gray-200/80 dark:bg-white/10 rounded-full overflow-hidden">
                                                     <div
@@ -1049,8 +1114,8 @@ function Dashboard() {
 
                                     {/* 核心大字 */}
                                     <div>
-                                        <div className="text-3xl font-bold font-mono tabular-nums tracking-tight leading-none text-gray-900 dark:text-white">
-                                            {assetRate}%
+                                        <div className="text-3xl font-bold font-mono tracking-tight leading-none text-gray-900 dark:text-white">
+                                            <RollingNumber value={assetRate} suffix="%" />
                                         </div>
                                         <div className="text-xs text-gray-600 dark:text-zinc-400 mt-1.5 truncate">
                                             {t('dashboard.health_available_rate', '健康可用率')}

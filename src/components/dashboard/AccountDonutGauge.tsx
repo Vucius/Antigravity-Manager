@@ -1,4 +1,5 @@
 import React from 'react';
+import { RollingNumber } from '../common/RollingNumber';
 
 export interface DonutSegment {
     key: string;
@@ -70,9 +71,10 @@ export const AccountDonutGauge: React.FC<AccountDonutGaugeProps> = ({
 
             {/* 中心总数字与标签 */}
             <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
-                <span className="text-3xl font-black font-mono tracking-tight text-gray-900 dark:text-base-content leading-none">
-                    {total}
-                </span>
+                <RollingNumber
+                    value={total}
+                    className="text-3xl font-black font-mono tracking-tight text-gray-900 dark:text-base-content leading-none"
+                />
                 {centerLabel && (
                     <span className="text-[10px] font-medium text-gray-400 dark:text-gray-500 mt-1">
                         {centerLabel}

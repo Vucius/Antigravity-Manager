@@ -35,6 +35,7 @@ import {
     CornerDownRight,
 } from 'lucide-react';
 import { motion } from 'framer-motion';
+import { ActivePill } from '../components/common/ActivePill';
 import type { DayUsagePoint } from '../components/token_stats/ActivityHeatmapCard';
 import type { HourlyUsagePoint } from '../components/token_stats/HourlyTrendBarCard';
 import type { ModelShareItem } from '../components/token_stats/TopModelsShareCard';
@@ -786,38 +787,56 @@ const TokenStats: React.FC = () => {
                             <button
                                 onClick={() => switchDashboardMode('cockpit')}
                                 aria-pressed={dashboardMode === 'cockpit'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
                                     dashboardMode === 'cockpit'
-                                        ? 'bg-white dark:bg-base-100 text-emerald-600 dark:text-emerald-400 shadow-sm font-semibold'
+                                        ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                             >
-                                <Terminal className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
-                                <span>{t('token_stats.mode_cockpit', '总览看板')}</span>
+                                {dashboardMode === 'cockpit' && (
+                                    <ActivePill
+                                        layoutId="token-stats-mode-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <Terminal className="relative z-10 w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" />
+                                <span className="relative z-10">{t('token_stats.mode_cockpit', '总览看板')}</span>
                             </button>
                             <button
                                 onClick={() => switchDashboardMode('insights')}
                                 aria-pressed={dashboardMode === 'insights'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
                                     dashboardMode === 'insights'
-                                        ? 'bg-white dark:bg-base-100 text-amber-600 dark:text-amber-400 shadow-sm font-semibold'
+                                        ? 'text-amber-600 dark:text-amber-400 font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                             >
-                                <Sparkles className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
-                                <span>{t('token_stats.mode_insights', '深度洞察')}</span>
+                                {dashboardMode === 'insights' && (
+                                    <ActivePill
+                                        layoutId="token-stats-mode-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <Sparkles className="relative z-10 w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
+                                <span className="relative z-10">{t('token_stats.mode_insights', '深度洞察')}</span>
                             </button>
                             <button
                                 onClick={() => switchDashboardMode('classic')}
                                 aria-pressed={dashboardMode === 'classic'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
                                     dashboardMode === 'classic'
-                                        ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm font-semibold'
+                                        ? 'text-blue-600 dark:text-blue-400 font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                             >
-                                <BarChart3 className="w-3.5 h-3.5 text-blue-500 dark:text-blue-400" />
-                                <span>{t('token_stats.mode_classic', '经典看板')}</span>
+                                {dashboardMode === 'classic' && (
+                                    <ActivePill
+                                        layoutId="token-stats-mode-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <BarChart3 className="relative z-10 w-3.5 h-3.5 text-blue-500 dark:text-blue-400" />
+                                <span className="relative z-10">{t('token_stats.mode_classic', '经典看板')}</span>
                             </button>
                         </div>
 
@@ -826,28 +845,40 @@ const TokenStats: React.FC = () => {
                             <button
                                 onClick={() => switchModelPerspective('routed')}
                                 aria-pressed={modelPerspective === 'routed'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
                                     modelPerspective === 'routed'
-                                        ? 'bg-white dark:bg-base-100 text-blue-600 dark:text-blue-400 shadow-sm font-semibold'
+                                        ? 'text-blue-600 dark:text-blue-400 font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                                 title={t('token_stats.perspective_routed_tip', '按实际路由与转发生效的模型统计消耗')}
                             >
-                                <Cpu className="w-3.5 h-3.5" />
-                                <span>{t('token_stats.perspective_routed', '实际路由')}</span>
+                                {modelPerspective === 'routed' && (
+                                    <ActivePill
+                                        layoutId="token-stats-perspective-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <Cpu className="relative z-10 w-3.5 h-3.5" />
+                                <span className="relative z-10">{t('token_stats.perspective_routed', '实际路由')}</span>
                             </button>
                             <button
                                 onClick={() => switchModelPerspective('requested')}
                                 aria-pressed={modelPerspective === 'requested'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 ${
                                     modelPerspective === 'requested'
-                                        ? 'bg-white dark:bg-base-100 text-purple-600 dark:text-purple-400 shadow-sm font-semibold'
+                                        ? 'text-purple-600 dark:text-purple-400 font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                                 title={t('token_stats.perspective_requested_tip', '按客户端发起请求时填写的原始模型统计')}
                             >
-                                <Zap className="w-3.5 h-3.5" />
-                                <span>{t('token_stats.perspective_requested', '请求模型')}</span>
+                                {modelPerspective === 'requested' && (
+                                    <ActivePill
+                                        layoutId="token-stats-perspective-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <Zap className="relative z-10 w-3.5 h-3.5" />
+                                <span className="relative z-10">{t('token_stats.perspective_requested', '请求模型')}</span>
                             </button>
                         </div>
                     </div>
@@ -859,15 +890,21 @@ const TokenStats: React.FC = () => {
                             <button
                                 onClick={() => switchTimeRange('minute')}
                                 aria-pressed={timeRange === 'minute'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1 ${
                                     timeRange === 'minute'
-                                        ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
+                                        ? 'text-gray-900 dark:text-base-content font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                                 title={t('token_stats.minute_tip', '按分钟粒度查看近 1 小时 / 24 小时')}
                             >
-                                <Zap className="w-3.5 h-3.5 text-amber-500" />
-                                <span>{t('token_stats.minute', '分钟')}</span>
+                                {timeRange === 'minute' && (
+                                    <ActivePill
+                                        layoutId="token-stats-range-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <Zap className="relative z-10 w-3.5 h-3.5 text-amber-500" />
+                                <span className="relative z-10">{t('token_stats.minute', '分钟')}</span>
                             </button>
 
                             {/* 分钟选中时直接内联无缝嵌入 1h/24h 细分子切项 */}
@@ -903,54 +940,78 @@ const TokenStats: React.FC = () => {
                             <button
                                 onClick={() => switchTimeRange('daily')}
                                 aria-pressed={timeRange === 'daily'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1 ${
                                     timeRange === 'daily'
-                                        ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
+                                        ? 'text-gray-900 dark:text-base-content font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                                 title={t('token_stats.daily_tip', '今日 00:00 至今 (按小时聚合)')}
                             >
-                                <Calendar className="w-3.5 h-3.5 text-emerald-500" />
-                                <span>{t('token_stats.daily', '今日')}</span>
+                                {timeRange === 'daily' && (
+                                    <ActivePill
+                                        layoutId="token-stats-range-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <Calendar className="relative z-10 w-3.5 h-3.5 text-emerald-500" />
+                                <span className="relative z-10">{t('token_stats.daily', '今日')}</span>
                             </button>
                             <button
                                 onClick={() => switchTimeRange('hourly')}
                                 aria-pressed={timeRange === 'hourly'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1 ${
                                     timeRange === 'hourly'
-                                        ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
+                                        ? 'text-gray-900 dark:text-base-content font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                                 title={t('token_stats.hourly_tip', '近 24 小时滚动统计 (按小时聚合)')}
                             >
-                                <Clock className="w-3.5 h-3.5 text-blue-500" />
-                                <span>{t('token_stats.hourly', '24小时')}</span>
+                                {timeRange === 'hourly' && (
+                                    <ActivePill
+                                        layoutId="token-stats-range-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <Clock className="relative z-10 w-3.5 h-3.5 text-blue-500" />
+                                <span className="relative z-10">{t('token_stats.hourly', '24小时')}</span>
                             </button>
                             <button
                                 onClick={() => switchTimeRange('weekly')}
                                 aria-pressed={timeRange === 'weekly'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1 ${
                                     timeRange === 'weekly'
-                                        ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
+                                        ? 'text-gray-900 dark:text-base-content font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                                 title={t('token_stats.weekly_tip', '近 7 天含今日 (按日聚合)')}
                             >
-                                <CalendarDays className="w-3.5 h-3.5 text-purple-500" />
-                                <span>{t('token_stats.weekly', '近7天')}</span>
+                                {timeRange === 'weekly' && (
+                                    <ActivePill
+                                        layoutId="token-stats-range-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <CalendarDays className="relative z-10 w-3.5 h-3.5 text-purple-500" />
+                                <span className="relative z-10">{t('token_stats.weekly', '近7天')}</span>
                             </button>
                             <button
                                 onClick={() => switchTimeRange('all')}
                                 aria-pressed={timeRange === 'all'}
-                                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1 ${
+                                className={`relative px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors flex items-center gap-1 ${
                                     timeRange === 'all'
-                                        ? 'bg-white dark:bg-base-100 text-gray-900 dark:text-base-content shadow-sm font-semibold'
+                                        ? 'text-gray-900 dark:text-base-content font-semibold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-base-content'
                                 }`}
                                 title={t('token_stats.all_time_tip', '全部历史记录 (按日聚合)')}
                             >
-                                <History className="w-3.5 h-3.5 text-cyan-500" />
-                                <span>{t('token_stats.all_time', '全部历史')}</span>
+                                {timeRange === 'all' && (
+                                    <ActivePill
+                                        layoutId="token-stats-range-pill"
+                                        className="rounded-lg bg-white dark:bg-base-100 shadow-sm"
+                                    />
+                                )}
+                                <History className="relative z-10 w-3.5 h-3.5 text-cyan-500" />
+                                <span className="relative z-10">{t('token_stats.all_time', '全部历史')}</span>
                             </button>
                         </div>
 

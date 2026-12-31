@@ -1,4 +1,5 @@
 import React from 'react';
+import { RollingNumber } from '../common/RollingNumber';
 
 export interface MultiRingGaugeMetric {
     key: string;
@@ -72,9 +73,11 @@ export const MultiRingGauge: React.FC<MultiRingGaugeProps> = ({
 
             {/* 中心数值与标签 */}
             <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
-                <span className="text-2xl font-black font-mono tracking-tight text-gray-900 dark:text-base-content leading-none">
-                    {centerValue}%
-                </span>
+                <RollingNumber
+                    value={centerValue}
+                    suffix="%"
+                    className="text-2xl font-black font-mono tracking-tight text-gray-900 dark:text-base-content leading-none"
+                />
                 {centerLabel && (
                     <span className="text-[10px] font-medium text-gray-400 dark:text-gray-500 mt-1 scale-95">
                         {centerLabel}

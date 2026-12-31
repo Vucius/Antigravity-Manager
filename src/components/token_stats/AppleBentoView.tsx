@@ -26,6 +26,7 @@ import { ModelShareItem } from './TopModelsShareCard';
 import { DayUsagePoint } from './ActivityHeatmapCard';
 import { AccountTokenStats, TokenStatsAggregated } from '../../pages/TokenStats';
 import { formatTokenStatsAxisTick } from '../../utils/tokenStatsRange';
+import { RollingNumber } from '../common/RollingNumber';
 
 interface TokenStatsSummary {
     total_input_tokens: number;
@@ -401,7 +402,7 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                         {/* 中间主指标 */}
                         <div className="my-2">
                             <div className="text-3xl font-extrabold tracking-tight text-gray-900 dark:text-white font-mono leading-none">
-                                {formatNumber(summary.total_tokens)}
+                                <RollingNumber value={formatNumber(summary.total_tokens)} />
                             </div>
                             <div className="text-[11px] text-gray-400 dark:text-gray-500 mt-2 flex items-center gap-1.5 font-mono">
                                 <span>{t('token_stats.input_short', '入')} {formatNumber(summary.total_input_tokens)}</span>
@@ -484,7 +485,7 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                         {/* 中间主指标 */}
                         <div className="my-2">
                             <div className="text-3xl font-extrabold tracking-tight text-emerald-600 dark:text-emerald-400 font-mono leading-none">
-                                ${totalEstimatedCost.toFixed(2)}
+                                <RollingNumber value={totalEstimatedCost.toFixed(2)} prefix="$" />
                             </div>
                             <div className="text-[11px] text-gray-400 dark:text-gray-500 mt-2 truncate">
                                 {t('token_stats.pricing_snapshot_hint', '基于当前单价快照加权累计')}
@@ -555,9 +556,10 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                         {/* 中间主指标 */}
                         <div className="my-2">
                             <div className="flex items-center gap-2">
-                                <span className="text-3xl font-extrabold tracking-tight text-gray-900 dark:text-white font-mono leading-none">
-                                    {formatNumber(summary.total_cached_tokens)}
-                                </span>
+                                <RollingNumber
+                                    value={formatNumber(summary.total_cached_tokens)}
+                                    className="text-3xl font-extrabold tracking-tight text-gray-900 dark:text-white font-mono leading-none"
+                                />
                                 <span className="text-[11px] font-bold px-1.5 py-0.5 rounded-md bg-[#30b0c7]/10 text-[#30b0c7] border border-[#30b0c7]/20 shrink-0">
                                     {t('token_stats.hit_rate_badge', {
                                         rate: cacheMetrics.hitRate.toFixed(1),
@@ -636,17 +638,19 @@ export const AppleBentoView: React.FC<AppleBentoViewProps> = ({
                         <div className="my-2">
                             <div className="flex items-baseline gap-3">
                                 <div className="flex items-baseline gap-1">
-                                    <span className="text-3xl font-extrabold tracking-tight text-gray-900 dark:text-white font-mono leading-none">
-                                        {summary.unique_accounts}
-                                    </span>
+                                    <RollingNumber
+                                        value={summary.unique_accounts}
+                                        className="text-3xl font-extrabold tracking-tight text-gray-900 dark:text-white font-mono leading-none"
+                                    />
                                     <span className="text-[11px] font-medium text-gray-400">
                                         {t('token_stats.account', '账号')}
                                     </span>
                                 </div>
                                 <div className="flex items-baseline gap-1">
-                                    <span className="text-3xl font-extrabold tracking-tight text-[#af52de] font-mono leading-none">
-                                        {modelShareItems.length}
-                                    </span>
+                                    <RollingNumber
+                                        value={modelShareItems.length}
+                                        className="text-3xl font-extrabold tracking-tight text-[#af52de] font-mono leading-none"
+                                    />
                                     <span className="text-[11px] font-medium text-gray-400">
                                         {t('token_stats.model', '模型')}
                                     </span>

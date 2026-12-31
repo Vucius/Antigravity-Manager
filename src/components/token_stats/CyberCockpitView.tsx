@@ -14,6 +14,8 @@ import { ModelShareItem } from './TopModelsShareCard';
 import { AccountTokenStats } from '../../pages/TokenStats';
 import { request as invoke } from '../../utils/request';
 import { UserTokenStatsModal, UserTokenSummaryItem } from '../user_tokens/UserTokenStatsModal';
+import { ActivePill } from '../common/ActivePill';
+import { RollingNumber } from '../common/RollingNumber';
 
 interface TokenStatsSummary {
     total_input_tokens: number;
@@ -415,7 +417,7 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                                         {t('token_stats.total_usage', '总消耗量')}
                                     </span>
                                     <div className="text-3xl sm:text-4xl font-black font-mono tracking-tight text-gray-900 dark:text-white leading-none mt-1 flex items-baseline gap-1.5">
-                                        <span>{formatNumber(summary?.total_tokens || 0)}</span>
+                                        <RollingNumber value={formatNumber(summary?.total_tokens || 0)} />
                                         <span className="text-xs font-medium text-gray-500 dark:text-gray-400">Tokens</span>
                                     </div>
                                     <div className="text-[11px] font-mono text-gray-500 dark:text-gray-400 mt-1 flex items-center flex-wrap gap-x-1.5 gap-y-0.5">
@@ -524,9 +526,10 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
 
                                     {/* 环心微缩总览 */}
                                     <div className="absolute flex flex-col items-center pointer-events-none text-center px-1">
-                                        <span className="text-sm font-extrabold font-mono text-gray-900 dark:text-white leading-none">
-                                            {focusedModel ? formatNumber(focusedModel.tokens) : formatNumber(summary?.total_tokens || 0)}
-                                        </span>
+                                        <RollingNumber
+                                            value={focusedModel ? formatNumber(focusedModel.tokens) : formatNumber(summary?.total_tokens || 0)}
+                                            className="text-sm font-extrabold font-mono text-gray-900 dark:text-white leading-none"
+                                        />
                                         <span className="text-[9px] font-mono text-gray-500 dark:text-gray-400 uppercase tracking-widest mt-0.5 truncate max-w-[68px]">
                                             {focusedModel ? `${focusedModel.pct}% ${t('token_stats.percentage', '占比')}` : 'SUMMARY'}
                                         </span>
@@ -549,7 +552,7 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                                         </button>
                                     </div>
                                     <div className="text-2xl font-black font-mono text-blue-600 dark:text-emerald-400 leading-none mt-1">
-                                        ${totalEstimatedCost.toFixed(2)}
+                                        <RollingNumber value={totalEstimatedCost.toFixed(2)} prefix="$" />
                                     </div>
                                     <div className="text-[10px] text-gray-500 dark:text-gray-400 font-mono mt-0.5">
                                         {t('token_stats.cockpit_avg_per_req', '均次')} ~${deepMetrics.avgCostPerReq < 0.01 ? deepMetrics.avgCostPerReq.toFixed(4) : deepMetrics.avgCostPerReq.toFixed(3)} / req
@@ -727,14 +730,15 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                                     })}
                                 </svg>
                                 <div className="absolute inset-x-0 bottom-0.5 flex flex-col items-center text-center leading-tight">
-                                    <span className="text-lg font-black font-mono text-gray-900 dark:text-white leading-none">
-                                        {formatNumber(summary?.total_cached_tokens || 0)}
-                                    </span>
+                                    <RollingNumber
+                                        value={formatNumber(summary?.total_cached_tokens || 0)}
+                                        className="text-lg font-black font-mono text-gray-900 dark:text-white leading-none"
+                                    />
                                     <span className="text-[8px] leading-none font-mono text-gray-400 dark:text-gray-500 uppercase tracking-wider mt-0.5">
                                         {t('token_stats.cockpit_cached_tokens', '复用 TOKEN 规模')}
                                     </span>
                                     <span className="text-[10px] leading-none font-mono text-gray-500 dark:text-gray-400 mt-1">
-                                        {t('token_stats.cockpit_hit_rate', '命中率')}: <strong className="text-teal-600 dark:text-emerald-400 font-mono">{cacheMetrics.hitRate.toFixed(1)}%</strong>
+                                        {t('token_stats.cockpit_hit_rate', '命中率')}: <RollingNumber value={cacheMetrics.hitRate.toFixed(1)} suffix="%" className="text-teal-600 dark:text-emerald-400 font-bold font-mono" />
                                     </span>
                                 </div>
                             </div>
@@ -756,36 +760,54 @@ export const CyberCockpitView: React.FC<CyberCockpitViewProps> = ({
                         <div className="flex items-center gap-0.5 bg-gray-100 dark:bg-[#121929] border border-gray-200 dark:border-[#1f2b42] rounded-lg p-0.5 w-full">
                             <button
                                 onClick={() => setRightTab('accounts')}
-                                className={`flex-1 py-1.5 px-1.5 text-center rounded-md text-[11px] font-mono font-medium transition-all whitespace-nowrap ${
+                                className={`relative flex-1 py-1.5 px-1.5 text-center rounded-md text-[11px] font-mono font-medium transition-colors whitespace-nowrap ${
                                     rightTab === 'accounts'
-                                        ? 'bg-white dark:bg-[#1e2a40] text-blue-600 dark:text-emerald-400 font-bold shadow-sm'
+                                        ? 'text-blue-600 dark:text-emerald-400 font-bold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                 }`}
                                 title={`${t('token_stats.cockpit_account_audit', '账号排查')} (${accountData.length})`}
                             >
-                                {t('token_stats.cockpit_tab_accounts', '账号')}
+                                {rightTab === 'accounts' && (
+                                    <ActivePill
+                                        layoutId="cockpit-right-tab-pill"
+                                        className="rounded-md bg-white dark:bg-[#1e2a40] shadow-sm"
+                                    />
+                                )}
+                                <span className="relative z-10">{t('token_stats.cockpit_tab_accounts', '账号')}</span>
                             </button>
                             <button
                                 onClick={() => setRightTab('models')}
-                                className={`flex-1 py-1.5 px-1.5 text-center rounded-md text-[11px] font-mono font-medium transition-all whitespace-nowrap ${
+                                className={`relative flex-1 py-1.5 px-1.5 text-center rounded-md text-[11px] font-mono font-medium transition-colors whitespace-nowrap ${
                                     rightTab === 'models'
-                                        ? 'bg-white dark:bg-[#1e2a40] text-blue-600 dark:text-blue-400 font-bold shadow-sm'
+                                        ? 'text-blue-600 dark:text-blue-400 font-bold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                 }`}
                                 title={`${t('token_stats.cockpit_model_rank', '模型排行')} (${modelShareItems.length})`}
                             >
-                                {t('token_stats.cockpit_tab_models', '模型')}
+                                {rightTab === 'models' && (
+                                    <ActivePill
+                                        layoutId="cockpit-right-tab-pill"
+                                        className="rounded-md bg-white dark:bg-[#1e2a40] shadow-sm"
+                                    />
+                                )}
+                                <span className="relative z-10">{t('token_stats.cockpit_tab_models', '模型')}</span>
                             </button>
                             <button
                                 onClick={() => setRightTab('users')}
-                                className={`flex-1 py-1.5 px-1.5 text-center rounded-md text-[11px] font-mono font-medium transition-all whitespace-nowrap ${
+                                className={`relative flex-1 py-1.5 px-1.5 text-center rounded-md text-[11px] font-mono font-medium transition-colors whitespace-nowrap ${
                                     rightTab === 'users'
-                                        ? 'bg-white dark:bg-[#1e2a40] text-purple-600 dark:text-purple-400 font-bold shadow-sm'
+                                        ? 'text-purple-600 dark:text-purple-400 font-bold'
                                         : 'text-gray-500 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
                                 }`}
                                 title={`${t('token_stats.cockpit_user_rank', '用户排行')} (${userTokensRank.length})`}
                             >
-                                {t('token_stats.cockpit_tab_users', '用户')}
+                                {rightTab === 'users' && (
+                                    <ActivePill
+                                        layoutId="cockpit-right-tab-pill"
+                                        className="rounded-md bg-white dark:bg-[#1e2a40] shadow-sm"
+                                    />
+                                )}
+                                <span className="relative z-10">{t('token_stats.cockpit_tab_users', '用户')}</span>
                             </button>
                         </div>
                     </div>

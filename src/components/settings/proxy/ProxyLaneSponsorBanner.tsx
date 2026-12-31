@@ -1,6 +1,8 @@
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Copy, ArrowUpRight } from 'lucide-react';
+import { ArrowUpRight } from 'lucide-react';
 import { showToast } from '../../common/ToastContainer';
+import { CopyIconFeedback } from '../../common/CopyIconFeedback';
 import proxyLaneMark from '../../../assets/sponsors/proxylane-mark.svg';
 
 /**
@@ -22,13 +24,16 @@ const openExternalUrl = async (url: string) => {
 
 export default function ProxyLaneSponsorBanner() {
     const { t, i18n } = useTranslation();
+    const [copied, setCopied] = useState(false);
     const link = i18n.language?.toLowerCase().startsWith('zh') ? LINK_ZH : LINK_DEFAULT;
 
     const copyCode = async (e: React.MouseEvent) => {
         e.stopPropagation();
         try {
             await navigator.clipboard.writeText(PROMO_CODE);
+            setCopied(true);
             showToast(t('settings.proxy_pool.sponsor.copied', 'Promo code copied'), 'success');
+            setTimeout(() => setCopied(false), 1500);
         } catch {
             showToast(PROMO_CODE, 'info');
         }
@@ -89,7 +94,12 @@ export default function ProxyLaneSponsorBanner() {
                 >
                     <span className="text-xs font-medium opacity-70">{t('settings.proxy_pool.sponsor.discount', '20% off')}</span>
                     <span className="text-[15px] font-black tracking-wide">{PROMO_CODE}</span>
-                    <Copy size={13} className="opacity-60" />
+                    <CopyIconFeedback
+                        copied={copied}
+                        size={13}
+                        className="opacity-60"
+                        copiedClassName="text-emerald-400 dark:text-emerald-600"
+                    />
                 </button>
                 <ArrowUpRight size={18} className="text-gray-400 group-hover:text-gray-900 dark:group-hover:text-white transition-colors" />
             </div>

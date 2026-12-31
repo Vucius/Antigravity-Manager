@@ -2,7 +2,7 @@ import { TeamQuota, hasSharedQuota, workspaceLabel } from './TeamQuota';
 import { ChannelBadge } from './ChannelBadge';
 import { useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Power, MoreHorizontal, BookCopy, Check, Trash2, X, Shield } from 'lucide-react';
+import { RefreshCw, Lock, Ban, Diamond, Gem, Zap, Circle, Clock, Tag, Power, MoreHorizontal, BookCopy, Trash2, X, Shield } from 'lucide-react';
 import { Account, ActiveClientsStatus, getAccountTier, hasAccountFlagshipCapability, hasCustomModelPriorities } from '../../types/account';
 import { formatAccountPriorityBadge, formatAccountPriorityTooltip, isValidPriorityNumber } from '../../utils/modelPriority';
 import { cn } from '../../utils/cn';
@@ -25,6 +25,7 @@ import { parseTags } from '../../utils/tagUtils';
 import { isFlagshipModel } from '../../utils/modelCategory';
 import AccountActionsModal from './AccountActionsModal';
 import SelectionCheckbox from './SelectionCheckbox';
+import { CopyIconFeedback } from '../common/CopyIconFeedback';
 
 interface AccountCardProps {
     account: Account;
@@ -174,11 +175,11 @@ function AccountCard({ account, selected, onSelect, isCurrent: propIsCurrent, ac
                             className="p-1 rounded hover:bg-gray-100 dark:hover:bg-base-200 text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 transition-colors shrink-0"
                             title={t('accounts.copy_credentials_tooltip', '复制账号凭据 (JSON)')}
                         >
-                            {isCopied ? (
-                                <Check className="w-3.5 h-3.5 text-emerald-500" />
-                            ) : (
-                                <BookCopy className="w-3.5 h-3.5" />
-                            )}
+                            <CopyIconFeedback
+                                copied={isCopied}
+                                idleIcon={<BookCopy className="w-3.5 h-3.5" />}
+                                size={14}
+                            />
                         </button>
                         <button
                             type="button"

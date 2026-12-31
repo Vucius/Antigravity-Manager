@@ -3,7 +3,7 @@ import { useEffect, useState, useMemo } from 'react';
 import {
     Maximize2, RefreshCw, ShieldAlert, Tag, Users,
     Laptop, Code2, Terminal, Blocks, Mail, Gem, Diamond, Circle, HelpCircle,
-    ArrowRight, Check, ChevronDown, Shuffle, Power, Feather, Copy, Pin, X,
+    ArrowRight, Check, ChevronDown, Shuffle, Power, Feather, Pin, X,
     Sparkles, Bot
 } from 'lucide-react';
 import { Gemini } from '@lobehub/icons';
@@ -27,6 +27,8 @@ import { isArgonModel } from '../../utils/modelCategory';
 import { GroupQuotaCard } from '../accounts/GroupQuotaCard';
 import { useConfigStore } from '../../stores/useConfigStore';
 import { useNowTick } from '../../hooks/useNowTick';
+import { RollingNumber } from '../common/RollingNumber';
+import { CopyIconFeedback } from '../common/CopyIconFeedback';
 
 type MiniTab = 'classic' | 'ide' | 'agy' | 'acp' | 'pool';
 
@@ -97,9 +99,11 @@ function MiniQuotaRow({
                             {resetText}
                         </span>
                     )}
-                    <span className={clsx("text-xs font-bold font-mono", getStatusColor(p))}>
-                        {p}%
-                    </span>
+                    <RollingNumber
+                        value={p}
+                        suffix="%"
+                        className={clsx("text-xs font-bold font-mono", getStatusColor(p))}
+                    />
                 </div>
             </div>
             <div className="w-full bg-gray-100 dark:bg-white/10 rounded-full h-1.5 overflow-hidden">
@@ -956,11 +960,12 @@ export default function MiniView() {
                                     <span className="text-xs font-semibold text-gray-800 dark:text-zinc-200 truncate">
                                         {displayedAccount.email}
                                     </span>
-                                    {copied ? (
-                                        <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                                    ) : (
-                                        <Copy className="w-2.5 h-2.5 text-gray-400 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
-                                    )}
+                                    <CopyIconFeedback
+                                        copied={copied}
+                                        size={12}
+                                        className="text-gray-400 opacity-0 group-hover:opacity-100 transition-opacity"
+                                        copiedClassName="text-emerald-500"
+                                    />
                                 </div>
 
                                 <div className="flex items-center gap-1 shrink-0">
