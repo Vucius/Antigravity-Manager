@@ -155,6 +155,13 @@ jobs:
           cd src-tauri
           "$LIB_TEST_BIN" --test-threads=1 proxy::thinking_store::
 
+      - name: Run PR2 review-fix regressions (verification only)
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 modules::token_stats::tests::clear_db modules::account::tests::test_apply_profile modules::account::tests::test_bind_device_profile_entrypoints
+
       - name: Check CLI discovery outside PATH (issue 3159)
         shell: bash
         timeout-minutes: 3
