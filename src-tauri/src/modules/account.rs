@@ -900,6 +900,167 @@ mod tests {
         std::env::remove_var("ABV_DATA_DIR");
     }
 
+    /// Isolated data dir for device-profile binding regressions; restores the env var on drop.
+    struct DataDirEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: TestDataDir,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl DataDirEnv {
+        fn new() -> Self {
+            let lock = SHARED_TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let dir = TestDataDir::new();
+            let previous = std::env::var_os("ABV_DATA_DIR");
+            std::env::set_var("ABV_DATA_DIR", dir.path());
+            Self {
+                _lock: lock,
+                _dir: dir,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for DataDirEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(old) => std::env::set_var("ABV_DATA_DIR", old),
+                None => std::env::remove_var("ABV_DATA_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_bind_device_profile_entrypoints_do_not_recreate_deleted_account() {
+        let _env = DataDirEnv::new();
+        let account = create_probe_test_account("bind-deleted-entry");
+        let account_path = get_accounts_dir()
+            .unwrap()
+            .join(format!("{}.json", account.id));
+        fs::remove_file(&account_path).unwrap();
+
+        let profile = crate::modules::device::generate_profile();
+        let err = bind_device_profile_with_profile(&account.id, profile, Some("custom".into()))
+            .expect_err("binding a deleted account must fail");
+        assert!(
+            err.contains("failed_to_read_account_data"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !account_path.exists(),
+            "bind_device_profile_with_profile must not recreate a deleted credential file"
+        );
+
+        let err = bind_device_profile(&account.id, "generate")
+            .expect_err("generate-binding a deleted account must fail");
+        assert!(
+            err.contains("failed_to_read_account_data"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !account_path.exists(),
+            "bind_device_profile must not recreate a deleted credential file"
+        );
+    }
+
+    #[test]
+    fn test_apply_profile_does_not_resurrect_account_deleted_after_snapshot() {
+        let _env = DataDirEnv::new();
+        let account = create_probe_test_account("apply-deleted-race");
+        let mut stale_snapshot = load_account(&account.id).unwrap();
+        let before_profile = stale_snapshot.device_profile.clone();
+        let before_history_len = stale_snapshot.device_history.len();
+        let account_path = get_accounts_dir()
+            .unwrap()
+            .join(format!("{}.json", account.id));
+
+        // Simulate the account being deleted between the unlocked read and the locked write.
+        fs::remove_file(&account_path).unwrap();
+
+        let profile = crate::modules::device::generate_profile();
+        let err = apply_profile_to_account(&mut stale_snapshot, profile, Some("race".into()), true)
+            .expect_err("apply_profile_to_account must fail when the account was deleted");
+        assert!(
+            err.contains("failed_to_read_account_data"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            !account_path.exists(),
+            "deleted credential file must not be rewritten from a stale snapshot"
+        );
+        assert_eq!(
+            stale_snapshot
+                .device_profile
+                .as_ref()
+                .map(|p| p.machine_id.clone()),
+            before_profile.as_ref().map(|p| p.machine_id.clone()),
+            "caller snapshot must stay untouched on failure"
+        );
+        assert_eq!(stale_snapshot.device_history.len(), before_history_len);
+    }
+
+    #[test]
+    fn test_apply_profile_preserves_original_error_and_file_for_corrupted_account() {
+        let _env = DataDirEnv::new();
+        let account = create_probe_test_account("apply-corrupted");
+        let mut snapshot = load_account(&account.id).unwrap();
+        let account_path = get_accounts_dir()
+            .unwrap()
+            .join(format!("{}.json", account.id));
+        let corrupted: &[u8] = b"{ this is not valid account json";
+        fs::write(&account_path, corrupted).unwrap();
+
+        let profile = crate::modules::device::generate_profile();
+        let err = apply_profile_to_account(&mut snapshot, profile, Some("corrupt".into()), true)
+            .expect_err("corrupted account file must surface the original parse error");
+        assert!(
+            err.starts_with("failed_to_parse_account_data"),
+            "original parse error must be preserved, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&account_path).unwrap(),
+            corrupted,
+            "corrupted file must not be overwritten from a stale snapshot"
+        );
+    }
+
+    #[test]
+    fn test_apply_profile_merges_into_latest_disk_snapshot() {
+        let _env = DataDirEnv::new();
+        let account = create_probe_test_account("apply-merge-latest");
+        let mut stale_snapshot = load_account(&account.id).unwrap();
+
+        // Concurrent writer updates the token after the caller took its snapshot.
+        let mut newer = load_account(&account.id).unwrap();
+        newer.token.access_token = "concurrent_access_token".to_string();
+        save_account(&newer).unwrap();
+
+        let profile = crate::modules::device::generate_profile();
+        let expected_machine_id = profile.machine_id.clone();
+        apply_profile_to_account(&mut stale_snapshot, profile, Some("merge".into()), true)
+            .expect("apply on an existing account must succeed");
+
+        let stored = load_account(&account.id).unwrap();
+        assert_eq!(stored.token.access_token, "concurrent_access_token");
+        assert_eq!(
+            stored
+                .device_profile
+                .as_ref()
+                .map(|p| p.machine_id.as_str()),
+            Some(expected_machine_id.as_str())
+        );
+        assert!(stored
+            .device_history
+            .iter()
+            .any(|h| h.is_current && h.label == "merge"));
+        assert_eq!(
+            stale_snapshot.device_history.len(),
+            stored.device_history.len()
+        );
+    }
+
     #[tokio::test]
     async fn test_stale_healthy_result_cannot_overwrite_same_second_validation_probe() {
         let _guard = SHARED_TEST_ENV_LOCK
@@ -6167,41 +6328,26 @@ fn apply_profile_to_account(
     // 遵循标准两级锁序 ACCOUNT_INDEX_LOCK -> ACCOUNT_FILE_LOCKS[id]，
     // 并在持外层锁后基于最新磁盘快照合并设备指纹字段，避免覆盖并发写盘的 token/限流状态。
     let _account_write = lock_account_file_updates()?;
-    if let Ok(mut latest) = load_account(&account.id) {
-        latest.device_profile = Some(profile.clone());
-        if add_history {
-            for h in latest.device_history.iter_mut() {
-                h.is_current = false;
-            }
-            latest.device_history.push(DeviceProfileVersion {
-                id: Uuid::new_v4().to_string(),
-                created_at: chrono::Utc::now().timestamp(),
-                label: label.unwrap_or_else(|| "generated".to_string()),
-                profile: profile.clone(),
-                is_current: true,
-            });
-        }
-        save_account(&latest)?;
-        account.device_profile = latest.device_profile;
-        account.device_history = latest.device_history;
-        return Ok(());
-    }
-
-    account.device_profile = Some(profile.clone());
+    // 锁内重读失败必须原样返回：账号可能在锁外快照与加锁之间被删除（此时 `save_account`
+    // 会把已删除的凭据文件重新写出），或磁盘文件已损坏（保留原始读取/解析错误，
+    // 不用旧快照覆盖）。因此这里绝不回退到锁外的旧快照。
+    let mut latest = load_account(&account.id)?;
+    latest.device_profile = Some(profile.clone());
     if add_history {
-        // Clear 'current' flag
-        for h in account.device_history.iter_mut() {
+        for h in latest.device_history.iter_mut() {
             h.is_current = false;
         }
-        account.device_history.push(DeviceProfileVersion {
+        latest.device_history.push(DeviceProfileVersion {
             id: Uuid::new_v4().to_string(),
             created_at: chrono::Utc::now().timestamp(),
             label: label.unwrap_or_else(|| "generated".to_string()),
-            profile: profile.clone(),
+            profile,
             is_current: true,
         });
     }
-    save_account(account)?;
+    save_account(&latest)?;
+    account.device_profile = latest.device_profile;
+    account.device_history = latest.device_history;
     Ok(())
 }
 

@@ -118,50 +118,35 @@ where
     result
 }
 
-/// 原子清空并重建 `token_stats.db`：全程持有 `TOKEN_STATS_WRITE_DB` 互斥锁，
-/// 先释放写连接、同步清理 `.db` / `-wal` / `-shm` 伴生文件，再重新初始化表结构，
-/// 消除并发 `record_usage()` 在空窗期建出无表空库或触发 WAL 损坏的竞态。
+/// 原子清空统计：始终在**同一个事务**内清空 `token_usage` 与 `token_stats_hourly` 两张表，
+/// 绝不删除或替换正在使用的 `.db` / `-wal` / `-shm` 文件。
+///
+/// 此前的“删库文件再重建”方案只串行化了本进程写入，查询连接并不持有写锁：删除后
+/// 新连接可写入重建的新库，而已有的读事务仍停留在旧库上，出现新旧库并存的撕裂视图；
+/// Windows 上文件被占用时还会静默残留旧数据。WAL 模式下 `DELETE` 事务对并发读事务
+/// 提供快照隔离：已有读事务保持清空前的一致快照，清空提交后的新读取看到空表，
+/// 清空之后的写入继续落在同一个数据库文件上。
 pub fn clear_db() -> Result<(), String> {
-    let db_path = get_db_path()?;
-    let slot = TOKEN_STATS_WRITE_DB.get_or_init(|| std::sync::Mutex::new(None));
-    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = None;
-
-    let mut remove_failed = false;
-    for suffix in ["", "-wal", "-shm"] {
-        let target = if suffix.is_empty() {
-            db_path.clone()
-        } else {
-            let mut os = db_path.as_os_str().to_os_string();
-            os.push(suffix);
-            PathBuf::from(os)
-        };
-        if let Err(e) = std::fs::remove_file(&target) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                remove_failed = true;
-                tracing::warn!(
-                    "[TokenStats] Failed to remove {} during clear_db: {}; will fall back to transactional DELETE",
-                    target.display(),
-                    e
-                );
-            }
+    with_write_conn(|conn| {
+        // 仅在表结构缺失时才初始化（避免对大表重复执行历史迁移扫描），再在同一事务内清空。
+        let table_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('token_usage', 'token_stats_hourly')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if table_count < 2 {
+            init_db_on_conn(conn)?;
         }
-    }
-
-    let mut conn = open_write_db(&db_path)?;
-    init_db_on_conn(&conn)?;
-    if remove_failed {
-        // Fallback when OS file locking (e.g. Windows concurrent read) prevented file unlink:
-        // guarantee cleared tables inside a single transaction so clear_db never silently succeeds with stale rows.
         let tx = conn.transaction().map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM token_usage", [])
             .map_err(|e| e.to_string())?;
         tx.execute("DELETE FROM token_stats_hourly", [])
             .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-    }
-    *guard = Some((db_path, conn));
-    Ok(())
+        tx.commit().map_err(|e| e.to_string())
+    })
 }
 
 /// 打开只读/查询连接：WAL 模式由 `init_db` / 写连接持久化在库头中，
@@ -2646,5 +2631,154 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM token_usage", [], |r| r.get(0))
             .expect("query count after write");
         assert_eq!(count_after_write, 1);
+    }
+
+    fn count_rows(conn: &Connection, table: &str) -> i64 {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+            .expect("count rows")
+    }
+
+    fn record_test_usage(email: &str) {
+        record_usage(
+            email,
+            "gemini-3-flash",
+            Some("gemini-3-flash"),
+            100,
+            50,
+            0,
+            0,
+            None,
+        )
+        .expect("record_usage");
+    }
+
+    #[test]
+    fn clear_db_empties_both_tables_in_place_without_replacing_the_db_file() {
+        let _guard = crate::modules::config::TestDataDirGuard::new("token_stats_clear_in_place");
+        init_db().expect("init isolated token_stats db");
+        record_test_usage("in-place@example.com");
+
+        // Marker stored in the database header: it only survives if the very same
+        // database file is kept (a delete-and-recreate clear would reset it to 0).
+        with_write_conn(|conn| {
+            conn.pragma_update(None, "user_version", 42)
+                .map_err(|e| e.to_string())
+        })
+        .expect("set marker");
+
+        let before = connect_db().expect("connect before clear");
+        assert_eq!(count_rows(&before, "token_usage"), 1);
+        assert_eq!(count_rows(&before, "token_stats_hourly"), 1);
+
+        clear_db().expect("clear_db must succeed");
+
+        let db_path = get_db_path().expect("db path");
+        assert!(db_path.exists(), "database file must be kept in place");
+        let after = connect_db().expect("connect after clear");
+        let marker: i64 = after
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("read marker");
+        assert_eq!(marker, 42, "clear_db must not replace the database file");
+        assert_eq!(count_rows(&after, "token_usage"), 0);
+        assert_eq!(count_rows(&after, "token_stats_hourly"), 0);
+        // A connection opened before the clear also observes the cleared tables.
+        assert_eq!(count_rows(&before, "token_usage"), 0);
+        assert_eq!(count_rows(&before, "token_stats_hourly"), 0);
+    }
+
+    #[test]
+    fn clear_db_keeps_existing_read_transaction_consistent_and_new_reads_see_cleared_data() {
+        let _guard = crate::modules::config::TestDataDirGuard::new("token_stats_clear_read_tx");
+        init_db().expect("init isolated token_stats db");
+        record_test_usage("before-clear@example.com");
+
+        // Pin a read snapshot from before the clear.
+        let mut pinned = connect_db().expect("connect pinned reader");
+        let pinned_tx = pinned.transaction().expect("begin read transaction");
+        assert_eq!(count_rows(&pinned_tx, "token_usage"), 1);
+
+        clear_db().expect("clear_db must not be blocked by an open read transaction");
+
+        // The already-open transaction keeps one consistent pre-clear snapshot.
+        assert_eq!(count_rows(&pinned_tx, "token_usage"), 1);
+        assert_eq!(count_rows(&pinned_tx, "token_stats_hourly"), 1);
+
+        // Fresh reads after the clear observe empty tables.
+        let fresh = connect_db().expect("connect fresh reader");
+        assert_eq!(count_rows(&fresh, "token_usage"), 0);
+        assert_eq!(count_rows(&fresh, "token_stats_hourly"), 0);
+
+        // Writes after the clear land in the same database the fresh readers use.
+        record_test_usage("after-clear@example.com");
+        assert_eq!(count_rows(&fresh, "token_usage"), 1);
+        assert_eq!(count_rows(&fresh, "token_stats_hourly"), 1);
+        let email: String = fresh
+            .query_row("SELECT account_email FROM token_usage", [], |r| r.get(0))
+            .expect("read post-clear row");
+        assert_eq!(email, "after-clear@example.com");
+
+        // The pinned reader is still isolated from the post-clear write until it ends.
+        assert_eq!(count_rows(&pinned_tx, "token_usage"), 1);
+        let pinned_email: String = pinned_tx
+            .query_row("SELECT account_email FROM token_usage", [], |r| r.get(0))
+            .expect("read pinned row");
+        assert_eq!(pinned_email, "before-clear@example.com");
+        pinned_tx.commit().expect("end read transaction");
+
+        // Once the snapshot ends, the same connection sees the current state.
+        assert_eq!(count_rows(&pinned, "token_usage"), 1);
+        let current_email: String = pinned
+            .query_row("SELECT account_email FROM token_usage", [], |r| r.get(0))
+            .expect("read current row");
+        assert_eq!(current_email, "after-clear@example.com");
+    }
+
+    #[test]
+    fn clear_db_concurrent_with_writers_keeps_tables_consistent() {
+        let _guard =
+            crate::modules::config::TestDataDirGuard::new("token_stats_clear_with_writers");
+        init_db().expect("init isolated token_stats db");
+
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    record_usage(
+                        &format!("writer-{worker}@example.com"),
+                        "gemini-3-flash",
+                        Some("gemini-3-flash"),
+                        100,
+                        50,
+                        0,
+                        0,
+                        None,
+                    )
+                    .expect("record_usage must succeed while clear_db runs");
+                }
+            }));
+        }
+        for _ in 0..5 {
+            clear_db().expect("clear_db must succeed while writers are active");
+        }
+        for h in handles {
+            h.join().expect("writer joined");
+        }
+
+        // Detail rows and hourly totals are always committed/cleared together.
+        let conn = connect_db().expect("connect read db");
+        let raw = count_rows(&conn, "token_usage");
+        let hourly_requests: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(request_count), 0) FROM token_stats_hourly",
+                [],
+                |r| r.get(0),
+            )
+            .expect("sum hourly requests");
+        assert_eq!(raw, hourly_requests);
+        assert!(raw <= 100);
+
+        clear_db().expect("final clear");
+        assert_eq!(count_rows(&conn, "token_usage"), 0);
+        assert_eq!(count_rows(&conn, "token_stats_hourly"), 0);
     }
 }
