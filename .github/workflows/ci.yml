@@ -201,6 +201,13 @@ jobs:
             proxy::mappers::claude::tests::test_create_claude_sse_stream_tool_call_interruption_preserves_tool_use_stop_reason \
             proxy::mappers::claude::tests::test_empty_stream_before_content_propagates_error_without_fake_completion
 
+      - name: Run PR2 review-fix regressions (verification only)
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 modules::token_stats::tests::clear_db modules::account::tests::test_apply_profile modules::account::tests::test_bind_device_profile_entrypoints
+
       - name: Run ThinkingStore regressions
         shell: bash
         timeout-minutes: 5
