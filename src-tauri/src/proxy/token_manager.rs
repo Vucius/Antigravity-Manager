@@ -850,7 +850,10 @@ impl TokenManager {
                                     .ok()
                                 });
                             if !latest.is_some_and(|t| {
-                                t.refresh_token == refresh_token && !t.has_independent_channel()
+                                t.refresh_token == refresh_token
+                                    && crate::modules::oauth::is_terminal_invalid_grant_for_token(
+                                        &t, &e,
+                                    )
                             }) {
                                 self.invalid_grant_failures.remove(account_id);
                                 return Err(e);
@@ -3270,6 +3273,22 @@ impl TokenManager {
         Self::get_model_quota_from_json(account_path, model_name)
     }
 
+    fn ensure_protected_models_array(
+        account_json: &mut serde_json::Value,
+    ) -> Result<&mut Vec<serde_json::Value>, String> {
+        if account_json
+            .get("protected_models")
+            .and_then(|value| value.as_array())
+            .is_none()
+        {
+            account_json["protected_models"] = serde_json::Value::Array(Vec::new());
+        }
+        account_json
+            .get_mut("protected_models")
+            .and_then(|value| value.as_array_mut())
+            .ok_or_else(|| "protected_models is not an array".to_string())
+    }
+
     /// 触发配额保护，限制特定模型 (Issue #621)
     /// 返回 true 如果发生了改变
     async fn trigger_quota_protection(
@@ -3281,12 +3300,8 @@ impl TokenManager {
         threshold: i32,
         model_name: &str,
     ) -> Result<bool, String> {
-        // 1. 初始化 protected_models 数组（如果不存在）
-        if account_json.get("protected_models").is_none() {
-            account_json["protected_models"] = serde_json::Value::Array(Vec::new());
-        }
-
-        let protected_models = account_json["protected_models"].as_array_mut().unwrap();
+        // 1. 初始化 protected_models 数组（如果不存在或非数组）
+        let protected_models = Self::ensure_protected_models_array(account_json)?;
 
         // 2. 检查是否已存在
         if !protected_models
@@ -3306,19 +3321,13 @@ impl TokenManager {
             // 3. 写入磁盘
             let model_name_owned = model_name.to_string();
             update_account_json(account_path, move |latest| {
-                if latest
-                    .get("protected_models")
-                    .and_then(|value| value.as_array())
-                    .is_none()
-                {
-                    latest["protected_models"] = serde_json::Value::Array(Vec::new());
-                }
-                let protected_models = latest["protected_models"].as_array_mut().unwrap();
-                if !protected_models
-                    .iter()
-                    .any(|model| model.as_str() == Some(&model_name_owned))
-                {
-                    protected_models.push(serde_json::Value::String(model_name_owned));
+                if let Ok(protected_models) = Self::ensure_protected_models_array(latest) {
+                    if !protected_models
+                        .iter()
+                        .any(|model| model.as_str() == Some(&model_name_owned))
+                    {
+                        protected_models.push(serde_json::Value::String(model_name_owned));
+                    }
                 }
             })
             .await?;
@@ -8332,6 +8341,36 @@ impl TokenManager {
             let guardian = self.qos_guardian.clone();
             if let Some(token) = self.tokens.get(&account_id).map(|r| r.value().clone()) {
                 tokio::spawn(async move {
+                    struct ProbeCompletionGuard {
+                        guardian: Arc<crate::proxy::qos_guardian::QoSGuardian>,
+                        account_id: String,
+                        level: usize,
+                        completed: bool,
+                    }
+                    impl Drop for ProbeCompletionGuard {
+                        fn drop(&mut self) {
+                            if !self.completed
+                                && self
+                                    .guardian
+                                    .finish_probe_failed(&self.account_id, self.level)
+                                    .is_some()
+                            {
+                                tracing::warn!(
+                                    "⚠️ [QoS Probe] Probe task for account {} (Level {}) aborted unexpectedly; escalating back to jail to prevent Probing blackhole.",
+                                    self.account_id,
+                                    self.level
+                                );
+                            }
+                        }
+                    }
+
+                    let mut completion_guard = ProbeCompletionGuard {
+                        guardian: guardian.clone(),
+                        account_id: account_id.clone(),
+                        level,
+                        completed: false,
+                    };
+
                     tracing::info!(
                         "🔍 [QoS Probe] Sending synthetic 'Hello' probe to account {} (Level {})...",
                         account_id,
@@ -8340,12 +8379,14 @@ impl TokenManager {
                     let probe_res = Self::send_pure_hello_probe_internal(&token).await;
                     match probe_res {
                         Ok(ttft_ms) if ttft_ms < 8000.0 => {
-                            tracing::info!(
-                                "🎉 [QoS Probe] Account {} PASSED probe ({:.2}s < 8s)! Moving to Half-Open probation.",
-                                account_id,
-                                ttft_ms / 1000.0
-                            );
-                            guardian.mark_probe_passed(&account_id, level);
+                            if guardian.finish_probe_passed(&account_id, level) {
+                                tracing::info!(
+                                    "🎉 [QoS Probe] Account {} PASSED probe ({:.2}s < 8s)! Moving to Half-Open probation.",
+                                    account_id,
+                                    ttft_ms / 1000.0
+                                );
+                            }
+                            completion_guard.completed = true;
                         }
                         Ok(ttft_ms) => {
                             tracing::warn!(
@@ -8353,13 +8394,16 @@ impl TokenManager {
                                 account_id,
                                 ttft_ms / 1000.0
                             );
-                            let (next_lv, wait) = guardian.mark_probe_failed(&account_id, level);
-                            tracing::warn!(
-                                "Account {} escalated to Level {} (wait {:?})",
-                                account_id,
-                                next_lv,
-                                wait
-                            );
+                            let escalated = guardian.finish_probe_failed(&account_id, level);
+                            completion_guard.completed = true;
+                            if let Some((next_lv, wait)) = escalated {
+                                tracing::warn!(
+                                    "Account {} escalated to Level {} (wait {:?})",
+                                    account_id,
+                                    next_lv,
+                                    wait
+                                );
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -8367,16 +8411,26 @@ impl TokenManager {
                                 account_id,
                                 err
                             );
-                            let (next_lv, wait) = guardian.mark_probe_failed(&account_id, level);
-                            tracing::warn!(
-                                "Account {} escalated to Level {} (wait {:?})",
-                                account_id,
-                                next_lv,
-                                wait
-                            );
+                            let escalated = guardian.finish_probe_failed(&account_id, level);
+                            completion_guard.completed = true;
+                            if let Some((next_lv, wait)) = escalated {
+                                tracing::warn!(
+                                    "Account {} escalated to Level {} (wait {:?})",
+                                    account_id,
+                                    next_lv,
+                                    wait
+                                );
+                            }
                         }
                     }
                 });
+            } else {
+                // 账号在探针派发瞬间已被卸载/重载：立即释放 Probing 状态，杜绝永久黑洞
+                tracing::debug!(
+                    "🧹 [QoS Probe] Account {} not found in active token pool; releasing orphaned Probing state.",
+                    account_id
+                );
+                guardian.release_probing_if_unloaded(&account_id);
             }
         }
     }
@@ -9480,6 +9534,104 @@ mod tests {
         assert!(
             json_blocked && !json_in_pool,
             "a real validation response must still block the account"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_warmup_403_policy_convergence_keeps_waf_and_blocks_validation() {
+        let sandbox = crate::modules::config::TestDataDirGuard::new("warmup_403_policy");
+        let accounts = sandbox.dir.join("accounts");
+        std::fs::create_dir(&accounts).unwrap();
+        let path = accounts.join("warmup-policy-test.json");
+        let token = crate::models::TokenData::new(
+            "fixture-access".into(),
+            "fixture-refresh".into(),
+            3600,
+            Some("warmup-policy@example.invalid".into()),
+            None,
+            None,
+            true,
+            None,
+        );
+        let account = crate::models::Account::new(
+            "warmup-policy-test".into(),
+            "warmup-policy@example.invalid".into(),
+            token,
+        );
+        let original = serde_json::to_vec(&account).unwrap();
+        std::fs::write(&path, &original).unwrap();
+
+        let probe_model = "gemini-3.8-flash-high";
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let manager = TokenManager::new(sandbox.dir.clone());
+            manager.load_accounts().await.unwrap();
+            assert!(manager.tokens.contains_key("warmup-policy-test"));
+
+            let waf_action = crate::proxy::pipeline::policy::apply_upstream_403(
+                &manager,
+                "Warmup",
+                "warmup-policy-test",
+                "warmup-policy@example.invalid",
+                403,
+                r#"{"error":{"code":403,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}"#,
+                Some(probe_model),
+                None,
+            )
+            .await;
+            let waf_preserved_pool = manager.tokens.contains_key("warmup-policy-test");
+            let waf_preserved_file = std::fs::read(&path).unwrap() == original;
+
+            let validation_action = crate::proxy::pipeline::policy::apply_upstream_403(
+                &manager,
+                "Warmup",
+                "warmup-policy-test",
+                "warmup-policy@example.invalid",
+                403,
+                r#"{"error":{"code":403,"message":"VALIDATION_REQUIRED: please verify your account"}}"#,
+                Some(probe_model),
+                None,
+            )
+            .await;
+            let persisted: crate::models::Account =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            (
+                waf_action,
+                waf_preserved_pool,
+                waf_preserved_file,
+                validation_action,
+                persisted.validation_blocked,
+                persisted.proxy_disabled_reason,
+                manager.tokens.contains_key("warmup-policy-test"),
+            )
+        })
+        .await;
+
+        let (
+            waf_action,
+            waf_preserved_pool,
+            waf_preserved_file,
+            validation_action,
+            validation_blocked,
+            proxy_disabled_reason,
+            in_pool_after_validation,
+        ) = result.expect("warmup 403 policy handling must not deadlock");
+        assert_eq!(
+            waf_action,
+            crate::proxy::pipeline::policy::Upstream403Action::IgnoreNonAccount
+        );
+        assert!(
+            waf_preserved_pool && waf_preserved_file,
+            "WAF/RESOURCE_EXHAUSTED 403 must not lock the account or rewrite its file"
+        );
+        assert_eq!(
+            validation_action,
+            crate::proxy::pipeline::policy::Upstream403Action::Forbidden
+        );
+        assert!(
+            validation_blocked
+                && proxy_disabled_reason.as_deref() == Some("validation_required")
+                && !in_pool_after_validation,
+            "non-structured validation wording must keep entering the 10m validation lock"
         );
     }
 
@@ -17234,5 +17386,25 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn test_ensure_protected_models_array_handles_missing_null_and_non_array() {
+        let mut missing = serde_json::json!({});
+        let arr = TokenManager::ensure_protected_models_array(&mut missing).unwrap();
+        assert!(arr.is_empty());
+
+        let mut null_val = serde_json::json!({ "protected_models": null });
+        let arr = TokenManager::ensure_protected_models_array(&mut null_val).unwrap();
+        assert!(arr.is_empty());
+
+        let mut wrong_type = serde_json::json!({ "protected_models": "corrupted" });
+        let arr = TokenManager::ensure_protected_models_array(&mut wrong_type).unwrap();
+        assert!(arr.is_empty());
+
+        let mut existing = serde_json::json!({ "protected_models": ["gemini-2.5-pro"] });
+        let arr = TokenManager::ensure_protected_models_array(&mut existing).unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0], "gemini-2.5-pro");
     }
 }

@@ -3,6 +3,71 @@
 > 完整版本历史记录。返回项目主页请查看 [README_ZH.md](README_ZH.md) | [English Changelog](CHANGELOG_EN.md)。
 
 *   **版本演进**:
+    *   **v5.0.9-beta.5 (2027-01-02)**:
+        -   **DeepSeek Harness 同步**：重复同步时保留已有的 Harness 配置，避免覆盖用户配置（PR #4475, Thanks to @UnnamedPeople-Chin）。
+        -   **请求日志**：统一列表和筛选查询使用的摘要字段，保持日志内容和返回格式不变（PR #4488, Thanks to @cubelikeplayDaniel）。
+        -   **回归测试**：关键路径 CI 验证端口占用解除后的启动重试（PR #4478，关联 #3105）、额度刷新失败时的回退（PR #4480，关联 #684）、OpenCode 配置和混用工具的请求转换（PR #4482，关联 #2389），以及 Claude 历史消息排序和流式响应收尾（PR #4484、#4490，关联 #690、#634）。Thanks to @cubelikeplayDaniel。
+
+    *   **v5.0.9-beta.4 (2026-12-31)**:
+        -   **[网关管线、鉴权与 WebSocket/QoS 加固] 统一四协议错误/自愈策略，修复 400 签名重试死循环并加固内部与管理端鉴权 (PR #4441, Thanks to @Vucius)**:
+            -   **鉴权边界收紧**: `/internal/*` 校验每进程内部令牌并拒绝携带浏览器 `Origin` / `Sec-Fetch-*` 头的请求；管理端鉴权禁用 URL `?key=` 与 `x-goog-api-key`，仅接受 `Authorization` / `x-api-key` 头；WebSocket 握手复用 HTTP 客户端 IP 信任策略（`ip_filter::resolve_client_ip`）。
+            -   **管线统一与重试治理**: 修复 OpenAI Completions / Responses 结构化输出中 400 `ThoughtSignatureError` 的无限重试循环；统一四协议 `try_auto_heal` 顺序与重试凭据固定；抽取 `pipeline::policy::{classify_upstream_403, apply_upstream_403}` 统一 403 判定与处理，并将预热 403 收敛至同一策略（Fixes #3555）；长延迟（>30 分钟）`ExplicitDelay` 429 优先快速轮换。
+            -   **模型映射与 WebSocket/QoS**: 自定义通配模型路由改为确定性排序，新增 `-xhigh` / `-tiered` 识别与版本无关的 Claude 快照后缀剥离；WebSocket `/v1/responses` 每轮实时复核 UserToken 与模型权限并记录失败轮次/上游模型；QoS Probing 增加租约、原子 CAS 完成态、容量上限、60 秒超时回收与账号卸载清理。
+            -   **回归防护**: 关键路径 CI 纳入 `qos_guardian`、`rotation`、统一 403 策略与预热策略收敛测试。
+        -   **[稳定性修复] 消除 Claude MCP XML、OpenAI 流式围栏与限流时间戳的 panic，并补齐账号/标准 ID 配额锁检查 (PR #4472, #4473, #4474, Thanks to @UnnamedPeople-Chin)**:
+            -   **Claude MCP XML 解析 (PR #4473)**: 闭合标签仅在后开标签之后搜索，消除倒置切片 panic；流式响应在工具调用前输出 `prefix_text` 以保持内容块索引递增；结束时刷新未闭合的 `<mcp__` 缓冲区，避免文本丢失。
+            -   **OpenAI 流式代码围栏 (PR #4472, Fixes #4035)**: 使用 UTF-8 字符边界安全计算尾部反引号起点，修复中文/Emoji/西里尔字符后的结构化输出流式 panic。
+            -   **限流与配额锁 (PR #4474)**: 对零值/1970 年前 reset 时间戳使用受检时间运算与回退，消除溢出 panic；`is_quota_exhausted_or_explicit_limited` 在关闭自适应熔断时仍检查账号级 `QuotaExhausted` 锁与标准化 `std_id` 周配额，避免请求路由到已锁账号。
+        -   **[安全数据库] 参数化 IP 访问日志查询并修复空表统计 (PR #4471, Thanks to @UnnamedPeople-Chin)**:
+            -   将 IP 日志搜索与计数改为绑定参数并对 `LIKE` 通配符转义，消除 SQL 注入风险且支持含引号搜索；`get_ip_stats` 聚合使用 `COALESCE(..., 0)`，空表或清空日志后不再因 `NULL` 失败。
+        -   **[代理池设置] 修复批量导入后健康检查回调清空代理列表与间隔输入校验 (PR #4476, Thanks to @UnnamedPeople-Chin)**:
+            -   `ProxyPoolSettings` 在批量导入时同步更新 `configRef`，`handleTestAll` / 轮询合并健康状态时基于最新引用，并防重复测试与卸载后更新；间隔输入改为受控输入并通过 `normalizeHealthCheckInterval` 规范为正整数（拒绝负数），抽取 `proxyPoolHealthMerge.ts` 并补充离线测试。
+        -   **[桌面端 UI 与 Dashboard] 加固前端构建/配置一致性，补齐企业等级徽章并修复窗口拖拽 (PR #4443, #4449, #4451, Thanks to @Vucius, @bobsongplus, @seaperson999)**:
+            -   **构建与配置 (PR #4443)**: Vite 自 `package.json` 注入 `__APP_VERSION__` 并同步 bump 脚本，避免设置页版本回退值漂移；Web / Headless 下用 `isTauri()` 守卫 CLI 路径探测，补齐 `TextSchedulerConfig` 类型；ApiProxy 采用冲突安全的配置合并与轮询浅比较并中止卸载后的在途测试；Dashboard 改用浅选择器、单实例受控添加账号弹窗、骨架屏/错误重试/空池状态，并补齐 12 个语言文件（含后续 5 个语言的 `common.retry`）。
+            -   **企业等级徽章 (PR #4451, Ref #4440)**: Dashboard 当前账号与 MiniView 切换列表/当前卡片展示 ENTERPRISE 徽章，优先使用 `workspaceLabel(quota)` 否则回退 `ENTERPRISE`，并与软色徽章风格统一。
+            -   **窗口拖拽 (PR #4449, Ref #4389, #4390, #4187)**: 导航栏空白区支持原生拖拽，移除 Navbar / MiniView 重复的 `startDragging()` 调用，修复 MiniView 拖拽区高度塌陷及轻量模式开关与拖拽冲突。
+        -   **[Linux Headless 安装] Release 元数据缺少 `tag_name` 时回退到公开重定向 (PR #4445, Thanks to @cubelikeplayDaniel)**:
+            -   修复 `install-headless.sh` 在 HTTP 200 但 JSON 无 `tag_name` 时因 `set -euo pipefail` 静默退出的问题，改为继续尝试公开 release 重定向（Ref #600）；补充离线 mock 回归脚本并接入 Frontend CI（`bash -n` + Python 测试）。
+        -   **[回归防护与文档] 扩充关键路径测试覆盖并更正账号存储安全说明 (PR #4454, #4457, #4463, #4467, #4469, Thanks to @cubelikeplayDaniel, @XIOQIGE)**:
+            -   **CI 覆盖**: 关键路径纳入完整 `proxy::pipeline::official_alignment_tests`（#4463, Ref #4130）、OpenAI 流式映射测试（#4472）、`proxy::rate_limit::tests`（#4474）、`qos_guardian` / `rotation` / 统一 403 与 429 策略测试（#4441, #4469）以及账号瞬态冷却选择测试（#4467）。
+            -   **文档**: 更正 README 中账号「加密 SQLite 存储」的不实表述为本地明文 JSON 存储（仅 ProxyAuth 密码使用 AES-256-GCM；#4457, Ref #4456），并补充维护者支持选项（#4454）。
+
+    *   **v5.0.9-beta.3 (2026-12-30)**:
+        -   **[macOS] 提高菜单栏图标的辨识度 (Ref #433; PR #4448, Thanks to @cubelikeplayDaniel)**:
+            -   按 Retina 菜单栏实际尺寸重绘图标，轮廓更对称，底部缺口更清楚。
+        -   **[统计与系统监控] 精简只读查询和 Linux 内存采集 (PR #4437, #4444, #4455, Thanks to @cubelikeplayDaniel)**:
+            -   复用 Token 用量趋势和小时、日、周回退聚合逻辑，统一 Linux 内存字段解析；保留统计口径和响应格式。
+        -   **[回归防护] 扩大关键路径 CI 覆盖 (PR #4450, #4458, #4460, #4462, #4464, Thanks to @cubelikeplayDaniel)**:
+            -   检查 Gemini 请求字段、OpenAI 流式响应收集、账号索引恢复、配额重置与恢复，以及 OAuth 回调监听。
+        -   **[构建] 恢复切号集成模块的 Rust 格式检查 (Ref #4431, #4435; PR #4438, Thanks to @cubelikeplayDaniel)**:
+            -   只调整格式，切号行为不变。
+
+    *   **v5.0.9-beta.2 (2026-12-27)**:
+        -   **[双槽位切号与凭证隔离] 跨平台对齐 Antigravity 2.43.1 `slottedTokenStorage` 双槽位切号并修复 Windows 切号竞态与凭据残留 (Ref #4431, #4435; PR #4432)**:
+            -   **统一双槽位契约与默认通道**: 集中 `slottedTokenStorage` 契约与 `select_unified_channel` 辅助逻辑；双通道账号在宿主版本未明确为旧版时默认优先走 `884` 个人通道（Slot 1），纯 `107` 账号兼容走经典款（Slot 0）。
+            -   **`saveUnified` / `removeUnified` 对称性与会话清理**: 按 session marker 路由 keyring 与文件读取并在导入时保留 `oauth_client_key`；补齐 macOS `-A` 创建、`-unified` 文件槽位与 `credential-user-scope` 清理，并在 Windows 切回经典 `107` 槽位时同步清理系统凭据中的 `gemini:credential-user-scope`。
+            -   **Windows 进程退出等待**: 在清理残留 language server 前等待 Windows Antigravity 进程完全退出，避免重启竞态。
+
+    *   **v5.0.9-beta.1 (2026-12-27)**:
+        -   **[版本序列修正] 预览版标签由 `v5.0.8-beta.*` 衔接至 `v5.0.9-beta.1`**:
+            -   **SemVer 顺序修正**: 正式版 `v5.0.8` 已在 `main` 发布，自本次预览版起切换为 `v5.0.9-beta.1`（紧接 `v5.0.8-beta.11` 演进），避免预发布版本号低于已发布的 `v5.0.8` 正式版导致更新判定倒挂，并同步对齐 `Settings.tsx` 中的初始版本默认值。
+        -   **[企业配额与封禁自愈] 持证 Gemini Enterprise 账号在配额刷新、模型目录与封禁探针中统一保持企业轨 (Ref #4380; PR #4424, Thanks to @seaperson999)**:
+            -   **防误降级为个人账号**: 在 `loadCodeAssist` 触发 consumer 轨道重试前优先查询 `business_ai_code::lookup_license`，持有许可证的账号保留企业项目与 `ENTERPRISE` 等级；查询失败时保护已绑定自定义 GCP 项目的账号且不影响个人账号重试。
+            -   **企业模型目录与探针解锁**: 持证账号改取 `:fetchConfig` 的 `availableExperiences` 替换旧端点模型目录（保留共有模型已解析额度，异常时沿用上次快照）；封禁探针改走企业端点并优先选用目录推荐模型，解决因旧端点 403 锁定后无法解锁的问题。
+        -   **[双通道 OAuth 与切号体验] 双通道 `invalid_grant` 自动故障转移、终态停用与解除后台刷新阻塞切号 (PR #4401, Thanks to @Maotechh)**:
+            -   **双通道故障转移与终态识别**: 主 OAuth 通道返回 `invalid_grant` 时自动在同轨道独立副通道间故障转移并清理失效主槽位（严防跨 `is_gcp_tos` 轨混提）；全部通道确认 `invalid_grant` 时标记终态并一致停用，且 `prepare_account_for_switch` 不再对终态 `invalid_grant` 误写 10 分钟 `VALIDATION_REQUIRED` 锁。
+            -   **切号交互解阻与即时同步**: 移除 `Accounts` 与 `Dashboard` 中 `handleSwitch` 对全局 `loading` 的拦截（保留单次防连点守卫），避免后台刷新配额期间吞掉切号点击，并在切号成功与失败后静默刷新账号列表。
+        -   **[桌面外观与静默启动] 修复「跟随系统」锁死原生外观并恢复静默自启动门禁 (Fixes #4427; PR #4421, #4428, Thanks to @fxzer, @UnnamedPeople-Chin)**:
+            -   **系统主题持续跟随**: 解耦原生主题偏好同步与 DOM 视觉渲染，仅向 `set_window_theme` 传递配置偏好（`system` 映射为 `None`），通过主线程有界同步更新应用与各窗口主题偏好，根治 macOS `NSApplication.appearance`（及 Windows `preferred_theme`）被锁死导致不随系统深浅色切换与竞态回读的问题，并修复顶栏主题快捷按钮在 `system` 模式下的图标与切换逻辑（Fixes #4427, PR #4428）。
+            -   **修复静默自启动被击穿**: 移除 `ThemeManager` 挂载 100ms 后重复调用 `win.show()` 的逻辑，统一交由 `src/main.tsx` -> `show_main_window` 受 Rust `startup_quiet` 闩锁管理（PR #4421）。
+        -   **[网关并发、安全加固与稳定性] 释放 IP 过滤跨请求读锁、消除 `protected_models` panic 并加固调试日志与导入校验 (PR #4411, #4413, #4415, #4419, Thanks to @beerhunters)**:
+            -   **消除长连接读锁阻塞**: `ip_filter` 在读取白名单/黑名单配置标志后立即释放 `security.read().await` 读锁，避免白名单放行路径上的长 SSE 流与同步 SQLite 查询阻塞后续 `security.write().await` 配置热更新（PR #4415）。
+            -   **配额保护防 panic**: 新增 `ensure_protected_models_array` 处理缺失、`null` 或非数组脏数据，消除 `trigger_quota_protection` 中的 `.as_array_mut().unwrap()` panic（PR #4419）。
+            -   **调试日志权限与原子重写**: Unix 下新建调试载荷文件与 manifest 强制 `0o600` 私有权限，并将 `prune_manifest_entries` 改为通过 `write_atomic` 原子替换（PR #4411）。
+            -   **自定义 DB 导入路径校验**: `admin_import_custom_db` 经 `spawn_blocking` 执行路径规范化与普通文件校验，提前以 `400 Bad Request` 拒绝缺失路径、目录及非普通文件（PR #4413）。
+        -   **[统计分析重构] 混合查询复用小时尾部辅助逻辑 (Ref #4342, #4353, #4355, #4363, #4372, #4385, #4391, #4422; PR #4430, Thanks to @cubelikeplayDaniel)**:
+            -   **去冗余重构**: 在 `token_stats.rs` 中抽取 `hourly_tail_where` 与 `for_each_hourly_row` 并在 `query_aggregated_hybrid`、`query_account_stats_hybrid` 与 `query_account_trend_hybrid` 中统一复用，保持查询与错误处理语义不变。
+
     *   **v5.0.8-beta.11 (2026-12-26)**:
         -   **[账号管理与排序] 修复配额与重置时间排序、持久化排序状态并支持按周配额重置时间排序 (PR #4400, #4402, Thanks to @Maotechh)**:
             -   **排序与拖拽修复**: 修复配额/重置时间排序逻辑，持久化排序状态，并在子集筛选模式下保留拖拽排序顺序（PR #4400）。

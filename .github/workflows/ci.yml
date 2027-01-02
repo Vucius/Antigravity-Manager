@@ -23,6 +23,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Test headless installer version fallback
+        run: |
+          bash -n scripts/install-headless.sh
+          python3 scripts/test-install-headless-fallback.py
+
       - name: Node.js setup
         uses: actions/setup-node@v4
         with:
@@ -146,7 +151,55 @@ jobs:
         timeout-minutes: 5
         run: |
           cd src-tauri
-          "$LIB_TEST_BIN" --test-threads=1 models::official_model::tests models::account::tests modules::config::tests modules::integration::tests proxy::config::tests proxy::middleware::auth::tests proxy::common::model_mapping::tests proxy::common::model_gate::tests proxy::mappers::common_utils::tests proxy::mappers::prompt_sanitizer::tests proxy::upstream::client::prompt_rewrite_tests proxy::pipeline::policy::tests::test_validation_challenge_requires_structured_403_reason proxy::token_manager::tests::test_gateway_validation_block_keeps_account_when_error_is_html proxy::tests::quota_protection proxy::tests::ultra_priority_tests utils::fs::tests utils::crypto::tests
+          "$LIB_TEST_BIN" --test-threads=1 models::official_model::tests models::account::tests modules::account::tests::test_load_account_index_with_ modules::config::tests modules::integration::tests modules::oauth_server::tests::serve_oauth_callback_listener_ proxy::config::tests proxy::middleware::auth::tests proxy::common::model_mapping::tests proxy::common::model_gate::tests proxy::mappers::common_utils::tests proxy::mappers::prompt_sanitizer::tests proxy::mappers::openai::collector::tests proxy::mappers::openai::streaming::tests proxy::mappers::claude::request::tests::test_mid_conversation_system_output_config_effort_overrides_top_level_low proxy::upstream::client::prompt_rewrite_tests proxy::pipeline::policy::tests::test_validation_challenge_requires_structured_403_reason proxy::pipeline::policy::tests::test_classify_upstream_403_unified_policy proxy::pipeline::policy::tests::test_request_level_429_first_attempt_does_not_lock_account proxy::pipeline::policy::tests::test_structured_429_details_take_priority_over_message_keywords proxy::pipeline::official_alignment_tests proxy::pipeline::rotation::tests proxy::qos_guardian::tests proxy::rate_limit::tests proxy::token_manager::tests::test_gateway_validation_block_keeps_account_when_error_is_html proxy::token_manager::tests::test_warmup_403_policy_convergence_keeps_waf_and_blocks_validation proxy::token_manager::tests::test_quota_weight_recovery_after_reset_and_snapshot_sync proxy::token_manager::tests::test_get_token_waits_for_transient_cooldown proxy::token_manager::tests::test_weekly_hard_quota_depleted_blocks_self_healing_until_weekly_reset proxy::tests::quota_protection proxy::tests::ultra_priority_tests utils::fs::tests utils::crypto::tests
+
+      - name: Run token statistics clear regression
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 --exact proxy::server::admin_parity_tests::token_stats_clear_http_is_atomic
+
+      - name: Run quota refresh fallback regressions
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 \
+            modules::quota::tests::test_quota_refresh_does_not_publish_full_quota_when_summary_is_denied \
+            modules::quota::tests::test_model_quota_percentage_
+
+      - name: Run OpenCode provider and mixed-tool regressions
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 \
+            proxy::opencode_sync::tests::test_sync_creates_antigravity_provider \
+            proxy::mappers::claude::request::tests::test_mixed_tools_injection_for_gemini_2_0 \
+            proxy::mappers::claude::request::tests::test_no_mixed_tools_for_older_gemini \
+            proxy::mappers::gemini::wrapper::tests::test_mixed_tools_injection_gemini_native \
+            proxy::mappers::openai::request::tests::test_mixed_tools_injection_openai
+
+      - name: Run Claude history ordering regressions
+        shell: bash
+        timeout-minutes: 3
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 \
+            proxy::mappers::claude::request::tests::test_thinking_blocks_ \
+            proxy::mappers::claude::request::tests::test_redacted_thinking_degradation
+
+      - name: Run Claude stream termination regressions
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          cd src-tauri
+          "$LIB_TEST_BIN" --test-threads=1 \
+            proxy::mappers::claude::tests::test_create_claude_sse_stream_initial_error_emits_standard_api_error_without_trailing_events \
+            proxy::mappers::claude::tests::test_create_claude_sse_stream_terminates_immediately_on_finish_reason_without_waiting_for_upstream_eof \
+            proxy::mappers::claude::tests::test_create_claude_sse_stream_tool_call_interruption_preserves_tool_use_stop_reason \
+            proxy::mappers::claude::tests::test_empty_stream_before_content_propagates_error_without_fake_completion
 
       - name: Run ThinkingStore regressions
         shell: bash
@@ -175,7 +228,7 @@ jobs:
         timeout-minutes: 5
         run: |
           cd src-tauri
-          "$LIB_TEST_BIN" --test-threads=1 proxy::server::admin_parity_tests
+          "$LIB_TEST_BIN" --test-threads=1 proxy::server::admin_parity_tests commands::proxy::tests::proxy_start_retries_after_initial_bind_failure
 
       - name: Real-device verification advisory for OS-coupled or repeated-fix PRs
         if: github.event_name == 'pull_request' && startsWith(matrix.platform, 'ubuntu')

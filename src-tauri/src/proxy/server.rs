@@ -3330,6 +3330,10 @@ async fn admin_test_model(
     let resp = client
         .post(&warmup_url)
         .header("Content-Type", "application/json")
+        .header(
+            crate::proxy::middleware::auth::INTERNAL_TOKEN_HEADER,
+            crate::proxy::middleware::auth::internal_process_token(),
+        )
         .json(&body)
         .send()
         .await
@@ -3869,16 +3873,14 @@ async fn admin_get_token_stats_account_trend_daily(
 }
 
 async fn admin_clear_token_stats() -> impl IntoResponse {
-    let res = tokio::task::spawn_blocking(token_stats::clear_db).await;
-
-    match res {
-        Ok(Ok(())) => {
+    let result = tokio::task::spawn_blocking(token_stats::clear_db)
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|result| result);
+    match result {
+        Ok(()) => {
             logger::log_info("[API] 已清除所有 Token 统计数据");
             StatusCode::OK
-        }
-        Ok(Err(e)) => {
-            logger::log_error(&format!("[API] 清除 Token 统计数据失败: {}", e));
-            StatusCode::INTERNAL_SERVER_ERROR
         }
         Err(e) => {
             logger::log_error(&format!("[API] 清除 Token 统计数据失败: {}", e));
@@ -4712,6 +4714,18 @@ struct CustomDbRequest {
     path: String,
 }
 
+fn resolve_custom_db_path(raw: &str) -> Result<String, &'static str> {
+    if raw.contains("..") {
+        return Err("非法路径: 不允许目录遍历");
+    }
+    let canonical_path =
+        std::fs::canonicalize(raw).map_err(|_| "非法路径: 目标文件不存在或无法解析")?;
+    if !canonical_path.is_file() {
+        return Err("非法路径: 目标不是普通文件");
+    }
+    Ok(canonical_path.to_string_lossy().to_string())
+}
+
 async fn admin_import_custom_db(
     State(state): State<AppState>,
     peer: Option<axum::extract::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
@@ -4719,17 +4733,28 @@ async fn admin_import_custom_db(
     Json(payload): Json<CustomDbRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ErrorResponse>)> {
     require_unproxied_loopback(peer, &headers)?;
-    // [SECURITY] 禁止目录遍历
-    if payload.path.contains("..") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
-                error: "非法路径: 不允许目录遍历".to_string(),
-            }),
-        ));
-    }
+    // [SECURITY] 禁止目录遍历并规范化路径，确保目标为普通文件（放进 spawn_blocking 避免阻塞 Tokio 线程）
+    let raw_path = payload.path;
+    let path_str = tokio::task::spawn_blocking(move || resolve_custom_db_path(&raw_path))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: format!("路径校验任务异常: {}", e),
+                }),
+            )
+        })?
+        .map_err(|msg| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: msg.to_string(),
+                }),
+            )
+        })?;
 
-    let account = migration::import_from_custom_db_path(payload.path)
+    let account = migration::import_from_custom_db_path(path_str)
         .await
         .map_err(|e| {
             (
@@ -4789,7 +4814,7 @@ async fn admin_sync_account_from_db(
     })?;
 
     if let Some(acc) = curr_account {
-        if acc.token.refresh_token == db_refresh_token {
+        if acc.token.matches_refresh_token(&db_refresh_token) {
             return Ok(Json(None));
         }
     }
@@ -6929,6 +6954,127 @@ pub(crate) mod admin_parity_tests {
     }
 
     #[tokio::test]
+    async fn token_stats_clear_http_is_atomic() {
+        const TEST: &str = "token_stats_clear_http_is_atomic";
+        if std::env::var_os("ABV_LOCAL_STATS_FIXTURE_CHILD").is_none() {
+            local_stats_fixture_subprocess(TEST, "configured").await;
+            return;
+        }
+
+        use crate::modules::token_stats;
+        use axum::http::StatusCode;
+        use rusqlite::Connection;
+        use std::time::Duration;
+
+        token_stats::init_db().unwrap();
+        let db_path = token_stats::get_db_path().unwrap();
+        let mut observer = Connection::open(&db_path).unwrap();
+        let record = || {
+            token_stats::record_usage(
+                "test@example.invalid",
+                "test-model",
+                None,
+                17,
+                3,
+                2,
+                0,
+                None,
+            )
+            .unwrap();
+        };
+        let totals = |conn: &Connection| -> (i64, i64) {
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM token_usage),
+                        (SELECT COALESCE(SUM(request_count), 0) FROM token_stats_hourly)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/stats/token/clear",
+            listener.local_addr().unwrap()
+        );
+        let app = local_stats_test_app();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            // Give SQLite's lock wait and the runner scheduler time to return a
+            // server response; the client must not time out in place of the server.
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap();
+        let clear = |phase: &'static str| {
+            let request = client.post(&url).bearer_auth("fixture-admin-key");
+            async move {
+                request
+                    .send()
+                    .await
+                    .unwrap_or_else(|e| panic!("token stats clear ({phase}): {e:?}"))
+                    .status()
+            }
+        };
+
+        record();
+        assert_eq!(totals(&observer), (1, 1));
+
+        // The second DELETE fails after the first one has run. Neither table may change.
+        observer
+            .execute_batch(
+                "CREATE TRIGGER refuse_hourly_delete BEFORE DELETE ON token_stats_hourly
+                 BEGIN SELECT RAISE(ABORT, 'fixture refuses hourly deletion'); END;",
+            )
+            .unwrap();
+        assert_eq!(
+            clear("injected deletion failure").await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(totals(&observer), (1, 1));
+        observer
+            .execute_batch("DROP TRIGGER refuse_hourly_delete")
+            .unwrap();
+
+        // Hold the SQLite writer slot throughout the HTTP request. It must fail
+        // with a bounded wait without replacing a database this connection is using.
+        let writer = observer
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        writer
+            .execute("UPDATE token_usage SET ttft_ms = 42", [])
+            .unwrap();
+        assert_eq!(
+            clear("writer contention").await,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        writer.commit().unwrap();
+        assert_eq!(totals(&observer), (1, 1));
+        assert_eq!(
+            observer
+                .query_row("SELECT ttft_ms FROM token_usage", [], |row| row
+                    .get::<_, f64>(0))
+                .unwrap(),
+            42.0
+        );
+
+        // An active WAL reader keeps its snapshot, then sees the new state on
+        // the same connection. Writes after clear still reach both tables.
+        let snapshot = observer.transaction().unwrap();
+        assert_eq!(totals(&snapshot), (1, 1));
+        assert_eq!(clear("active reader").await, StatusCode::OK);
+        assert_eq!(totals(&snapshot), (1, 1));
+        snapshot.commit().unwrap();
+        assert_eq!(totals(&observer), (0, 0));
+        assert_eq!(clear("already empty").await, StatusCode::OK);
+        record();
+        assert_eq!(totals(&observer), (1, 1));
+        drop(observer);
+        assert_eq!(totals(&Connection::open(db_path).unwrap()), (1, 1));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn local_stats_web_requires_admin() {
         if std::env::var_os("ABV_LOCAL_STATS_FIXTURE_CHILD").is_none() {
             local_stats_fixture_subprocess("local_stats_web_requires_admin", "configured").await;
@@ -7877,5 +8023,33 @@ mod stats_query_deserialization_tests {
             dual.resolved_parts(),
             (Some("daily".to_string()), Some(1_700_000_300))
         );
+    }
+
+    #[test]
+    fn test_resolve_custom_db_path_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("state.vscdb");
+        let conn = rusqlite::Connection::open(&file_path).unwrap();
+        conn.execute("CREATE TABLE ItemTable (key TEXT, value TEXT)", [])
+            .unwrap();
+        drop(conn);
+
+        let resolved = resolve_custom_db_path(file_path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            std::path::PathBuf::from(&resolved),
+            std::fs::canonicalize(&file_path).unwrap()
+        );
+        // Verify canonicalized path (including Windows verbatim \\?\ prefix) opens cleanly in SQLite.
+        let reopened = rusqlite::Connection::open(&resolved).unwrap();
+        let count: i64 = reopened
+            .query_row("SELECT COUNT(*) FROM ItemTable", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        assert!(resolve_custom_db_path(dir.path().to_str().unwrap()).is_err());
+        assert!(
+            resolve_custom_db_path(dir.path().join("missing.vscdb").to_str().unwrap()).is_err()
+        );
+        assert!(resolve_custom_db_path("../state.vscdb").is_err());
     }
 }

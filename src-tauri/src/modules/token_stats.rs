@@ -1,4 +1,4 @@
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -116,37 +116,6 @@ where
         *guard = None;
     }
     result
-}
-
-/// 原子清空统计：始终在**同一个事务**内清空 `token_usage` 与 `token_stats_hourly` 两张表，
-/// 绝不删除或替换正在使用的 `.db` / `-wal` / `-shm` 文件。
-///
-/// 此前的“删库文件再重建”方案只串行化了本进程写入，查询连接并不持有写锁：删除后
-/// 新连接可写入重建的新库，而已有的读事务仍停留在旧库上，出现新旧库并存的撕裂视图；
-/// Windows 上文件被占用时还会静默残留旧数据。WAL 模式下 `DELETE` 事务对并发读事务
-/// 提供快照隔离：已有读事务保持清空前的一致快照，清空提交后的新读取看到空表，
-/// 清空之后的写入继续落在同一个数据库文件上。
-pub fn clear_db() -> Result<(), String> {
-    with_write_conn(|conn| {
-        // 仅在表结构缺失时才初始化（避免对大表重复执行历史迁移扫描），再在同一事务内清空。
-        let table_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'table' AND name IN ('token_usage', 'token_stats_hourly')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if table_count < 2 {
-            init_db_on_conn(conn)?;
-        }
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM token_usage", [])
-            .map_err(|e| e.to_string())?;
-        tx.execute("DELETE FROM token_stats_hourly", [])
-            .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
-    })
 }
 
 /// 打开只读/查询连接：WAL 模式由 `init_db` / 写连接持久化在库头中，
@@ -314,6 +283,21 @@ fn migrate_legacy_unmapped_models(conn: &Connection) {
             params![routed_model, original_model],
         );
     }
+}
+
+/// Clear both sources of token statistics without replacing the live WAL database.
+pub(crate) fn clear_db() -> Result<(), String> {
+    let mut conn = connect_db()?;
+    // Serialize with record_usage: a request is recorded completely before or
+    // after this clear, and readers can continue using their existing snapshots.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM token_usage", [])
+        .map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM token_stats_hourly", [])
+        .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Record token usage from a request (pooled persistent write connection + single atomic transaction)
@@ -788,6 +772,18 @@ fn read_trend_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String, 
     ))
 }
 
+fn collect_trend_map(
+    rows: impl Iterator<Item = rusqlite::Result<(String, String, u64)>>,
+) -> Result<std::collections::BTreeMap<String, std::collections::HashMap<String, u64>>, String> {
+    let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
+        std::collections::BTreeMap::new();
+    for row in rows {
+        let (period, key, total) = row.map_err(|e| e.to_string())?;
+        trend_map.entry(period).or_default().insert(key, total);
+    }
+    Ok(trend_map)
+}
+
 fn collect_account_trend_points(
     trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>>,
 ) -> Vec<AccountTrendPoint> {
@@ -907,6 +903,31 @@ pub(crate) fn get_minute_stats_with_conn(
     collect_rows(rows)
 }
 
+fn query_aggregated_raw(
+    conn: &Connection,
+    cutoff: i64,
+    period_expr: &str,
+) -> Result<Vec<TokenStatsAggregated>, String> {
+    let sql = format!(
+        "SELECT {period_expr} as bucket,
+            SUM(input_tokens) as input,
+            SUM(output_tokens) as output,
+            SUM(cached_tokens) as cached,
+            SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
+            SUM(total_tokens) as total,
+            COUNT(*) as count
+         FROM token_usage
+         WHERE timestamp >= ?1
+         GROUP BY bucket
+         ORDER BY bucket ASC"
+    );
+    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([cutoff], read_aggregated_row)
+        .map_err(|e| e.to_string())?;
+    collect_rows(rows)
+}
+
 /// Get hourly aggregated stats for a time range
 pub fn get_hourly_stats(
     hours: i64,
@@ -934,27 +955,11 @@ pub(crate) fn get_hourly_stats_with_conn(
         }
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime')) as hour_bucket,
-                SUM(input_tokens) as input,
-                SUM(output_tokens) as output,
-                SUM(cached_tokens) as cached,
-                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
-                SUM(total_tokens) as total,
-                COUNT(*) as count
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY hour_bucket
-         ORDER BY hour_bucket ASC",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff], read_aggregated_row)
-        .map_err(|e| e.to_string())?;
-
-    collect_rows(rows)
+    query_aggregated_raw(
+        conn,
+        cutoff,
+        "strftime('%Y-%m-%d %H:00', datetime(timestamp, 'unixepoch', 'localtime'))",
+    )
 }
 
 /// Get daily aggregated stats for a time range
@@ -984,27 +989,11 @@ pub(crate) fn get_daily_stats_with_conn(
         }
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime')) as day_bucket,
-                SUM(input_tokens) as input,
-                SUM(output_tokens) as output,
-                SUM(cached_tokens) as cached,
-                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
-                SUM(total_tokens) as total,
-                COUNT(*) as count
-         FROM token_usage
-         WHERE timestamp >= ?1
-         GROUP BY day_bucket
-         ORDER BY day_bucket ASC",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff], read_aggregated_row)
-        .map_err(|e| e.to_string())?;
-
-    collect_rows(rows)
+    query_aggregated_raw(
+        conn,
+        cutoff,
+        "strftime('%Y-%m-%d', datetime(timestamp, 'unixepoch', 'localtime'))",
+    )
 }
 
 /// Get weekly aggregated stats
@@ -1034,27 +1023,11 @@ pub(crate) fn get_weekly_stats_with_conn(
         }
     }
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT strftime('%Y-W%W', datetime(timestamp, 'unixepoch', 'localtime')) as week_bucket,
-                SUM(input_tokens) as input, 
-                SUM(output_tokens) as output,
-                SUM(cached_tokens) as cached,
-                SUM(COALESCE(reasoning_tokens, 0)) as reasoning,
-                SUM(total_tokens) as total,
-                COUNT(*) as count
-         FROM token_usage 
-         WHERE timestamp >= ?1
-         GROUP BY week_bucket
-         ORDER BY week_bucket ASC",
-        )
-        .map_err(|e| e.to_string())?;
-
-    let rows = stmt
-        .query_map([cutoff_timestamp], read_aggregated_row)
-        .map_err(|e| e.to_string())?;
-
-    collect_rows(rows)
+    query_aggregated_raw(
+        conn,
+        cutoff_timestamp,
+        "strftime('%Y-W%W', datetime(timestamp, 'unixepoch', 'localtime'))",
+    )
 }
 
 /// Get per-account statistics for a time range
@@ -1294,19 +1267,11 @@ pub(crate) fn get_model_trend_minute_with_conn(
 
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
-    let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
-        std::collections::BTreeMap::new();
-
     let rows = stmt
         .query_map(params![cutoff, step_secs], read_trend_row)
         .map_err(|e| e.to_string())?;
 
-    for row in rows {
-        let (period, model, total) = row.map_err(|e| e.to_string())?;
-        trend_map.entry(period).or_default().insert(model, total);
-    }
-
-    Ok(collect_model_trend_points(trend_map))
+    Ok(collect_model_trend_points(collect_trend_map(rows)?))
 }
 
 pub fn get_model_trend_hourly(
@@ -1347,19 +1312,11 @@ pub(crate) fn get_model_trend_hourly_with_conn(
 
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
-    let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
-        std::collections::BTreeMap::new();
-
     let rows = stmt
         .query_map([cutoff], read_trend_row)
         .map_err(|e| e.to_string())?;
 
-    for row in rows {
-        let (period, model, total) = row.map_err(|e| e.to_string())?;
-        trend_map.entry(period).or_default().insert(model, total);
-    }
-
-    Ok(collect_model_trend_points(trend_map))
+    Ok(collect_model_trend_points(collect_trend_map(rows)?))
 }
 
 pub fn get_model_trend_daily(
@@ -1394,19 +1351,11 @@ pub(crate) fn get_model_trend_daily_with_conn(
 
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
 
-    let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
-        std::collections::BTreeMap::new();
-
     let rows = stmt
         .query_map([cutoff], read_trend_row)
         .map_err(|e| e.to_string())?;
 
-    for row in rows {
-        let (period, model, total) = row.map_err(|e| e.to_string())?;
-        trend_map.entry(period).or_default().insert(model, total);
-    }
-
-    Ok(collect_model_trend_points(trend_map))
+    Ok(collect_model_trend_points(collect_trend_map(rows)?))
 }
 
 pub fn get_account_trend_minute(
@@ -1446,19 +1395,11 @@ pub(crate) fn get_account_trend_minute_with_conn(
         )
         .map_err(|e| e.to_string())?;
 
-    let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
-        std::collections::BTreeMap::new();
-
     let rows = stmt
         .query_map(params![cutoff, step_secs], read_trend_row)
         .map_err(|e| e.to_string())?;
 
-    for row in rows {
-        let (period, account, total) = row.map_err(|e| e.to_string())?;
-        trend_map.entry(period).or_default().insert(account, total);
-    }
-
-    Ok(collect_account_trend_points(trend_map))
+    Ok(collect_account_trend_points(collect_trend_map(rows)?))
 }
 
 pub fn get_account_trend_hourly(
@@ -1499,19 +1440,11 @@ pub(crate) fn get_account_trend_hourly_with_conn(
         )
         .map_err(|e| e.to_string())?;
 
-    let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
-        std::collections::BTreeMap::new();
-
     let rows = stmt
         .query_map([cutoff], read_trend_row)
         .map_err(|e| e.to_string())?;
 
-    for row in rows {
-        let (period, account, total) = row.map_err(|e| e.to_string())?;
-        trend_map.entry(period).or_default().insert(account, total);
-    }
-
-    Ok(collect_account_trend_points(trend_map))
+    Ok(collect_account_trend_points(collect_trend_map(rows)?))
 }
 
 pub fn get_account_trend_daily(
@@ -1552,19 +1485,11 @@ pub(crate) fn get_account_trend_daily_with_conn(
         )
         .map_err(|e| e.to_string())?;
 
-    let mut trend_map: std::collections::BTreeMap<String, std::collections::HashMap<String, u64>> =
-        std::collections::BTreeMap::new();
-
     let rows = stmt
         .query_map([cutoff], read_trend_row)
         .map_err(|e| e.to_string())?;
 
-    for row in rows {
-        let (period, account, total) = row.map_err(|e| e.to_string())?;
-        trend_map.entry(period).or_default().insert(account, total);
-    }
-
-    Ok(collect_account_trend_points(trend_map))
+    Ok(collect_account_trend_points(collect_trend_map(rows)?))
 }
 
 #[cfg(test)]
